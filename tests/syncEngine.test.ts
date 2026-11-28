@@ -322,6 +322,28 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
         });
     };
 
+    test('a pass reads only the records of each folder it goes into, never all of them for each folder', async () => {
+        // Unhiding a folder of old projects (thousands of folders, every .git's): reading every record for each
+        // folder made the pass slower with every file it brought down, and the daemon too busy to answer the app
+        const drive = makeMockDrive();
+        const engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger, uploadAtOnce);
+        for (let i = 0; i < 30; i++) {
+            drive.add(`Projects/p${i}/src/deep/x${i}`, `${i}`);
+        }
+        engine.availability.setPin(drive.root.uid, 'pinned', false);
+        try {
+            await engine.start();
+            expect(await readFile(path.join(stateDb.getSettings().syncDir, 'Projects/p29/src/deep/x29'), 'utf8')).toBe('29');
+            const getAllItems = spyOn(stateDb, 'getAllItems');
+            await engine.reconcileNow();
+            // 91 folders: a handful of reads of every record for the whole pass, not one per folder
+            expect(getAllItems.mock.calls.length).toBeLessThan(10);
+            getAllItems.mockRestore();
+        } finally {
+            await engine.stop();
+        }
+    });
+
     describe('remote index', () => {
         const setup = () => {
             const remoteNodes = new Map<string, NodeEntity & { content?: string }>();
