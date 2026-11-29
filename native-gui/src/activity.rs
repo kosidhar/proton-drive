@@ -66,19 +66,49 @@ pub(crate) fn shows_cloud(kind: ActivityKind) -> bool {
 }
 
 /// Whether an entry is about something shared with the account (#487): its item isn't in the sync folder, so it has no
-/// path. Its row names the item from its details, and offers no Show in Files (which would show the sync folder) or
-/// Open (a name is no path: it could open a file of My files that only has the same name).
+/// path. Its row reads the structured `item_name` (falling back to details for legacy rows, #493), and offers no Show
+/// in Files (which would show the sync folder) or Open (a name is no path: it could open a file of My files that only
+/// has the same name).
 pub(crate) fn is_shared_with_me(action: &str, rel_path: &str) -> bool {
     action == "share" && rel_path.is_empty()
 }
 
-/// What the File column says of an entry: its path; for one about something shared with the account, the item's name
-/// as its details give it, or the details whole when they are worded otherwise.
-pub(crate) fn file_column<'a>(action: &str, rel_path: &'a str, details: &'a str) -> &'a str {
+/// The icon shown beside an Activity entry's name: from the daemon's structured `itemKind` when present (#493),
+/// else the legacy heuristic (`mkdir` or taken-away path without a dot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryIcon {
+    Folder,
+    File,
+    Doc,
+    Sheet,
+}
+
+pub(crate) fn entry_icon(action: &str, rel_path: &str, item_kind: Option<&str>, taken_away: bool) -> EntryIcon {
+    match item_kind {
+        Some("folder") => EntryIcon::Folder,
+        Some("doc") => EntryIcon::Doc,
+        Some("sheet") => EntryIcon::Sheet,
+        Some(_) => EntryIcon::File,
+        None if action == "mkdir" || (taken_away && !rel_path.contains('.')) => EntryIcon::Folder,
+        None => EntryIcon::File,
+    }
+}
+
+/// What the File column says of an entry: its path; for one about something shared with the account, its structured
+/// `item_name` when the daemon gave one (#493), else the item's name parsed from legacy details, or the details whole.
+pub(crate) fn file_column<'a>(
+    action: &str,
+    rel_path: &'a str,
+    item_name: Option<&'a str>,
+    details: &'a str,
+) -> &'a str {
     if !is_shared_with_me(action, rel_path) {
         return rel_path;
     }
-    // As the daemon words them (src/daemon/sharedWithMe.ts)
+    if let Some(name) = item_name.filter(|n| !n.is_empty()) {
+        return name;
+    }
+    // Legacy rows written before #493 had no itemName column: fall back to the daemon's sentence
     let name = details
         .strip_prefix("Accepted an invitation to ")
         .or_else(|| details.strip_prefix("Declined an invitation to "))
@@ -321,7 +351,19 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_with_me_entry_names_its_item_from_its_details() {
+    fn a_shared_with_me_entry_reads_structured_name_and_kind_and_falls_back_for_legacy_rows() {
+        // Structured item_name wins regardless of details wording (#493)
+        for (item_name, item_kind, details, expected_icon) in [
+            ("Trip photos", "folder", "Accepted an invitation to Trip photos", EntryIcon::Folder),
+            ("Budget.xlsx", "sheet", "Declined an invitation to Budget.xlsx", EntryIcon::Sheet),
+            ("Design review", "folder", "Custom future sentence", EntryIcon::Folder),
+            ("Roadmap", "doc", "Accepted an invitation to Roadmap", EntryIcon::Doc),
+            ("report.pdf", "file", "Downloaded report.pdf to Downloads", EntryIcon::File),
+        ] {
+            assert_eq!(file_column("share", "", Some(item_name), details), item_name, "{details}");
+            assert_eq!(entry_icon("share", "", Some(item_kind), false), expected_icon, "{item_kind}");
+        }
+        // Legacy rows without item_name still fall back to sentence parsing
         for (details, name) in [
             ("Accepted an invitation to Trip photos", "Trip photos"),
             ("Declined an invitation to Budget.xlsx", "Budget.xlsx"),
@@ -332,11 +374,14 @@ mod tests {
             ("Something else happened", "Something else happened"),
             ("Left ", "Left "),
         ] {
-            assert_eq!(file_column("share", "", details), name, "{details}");
+            assert_eq!(file_column("share", "", None, details), name, "{details}");
         }
-        // An item shared from My files has its path; other entries are as they were
-        assert_eq!(file_column("share", "Docs/a.txt", "Shared with a link"), "Docs/a.txt");
-        assert_eq!(file_column("upload", "", "Uploaded"), "");
+        // An item shared from My files keeps its path; other entries keep legacy icon heuristics
+        assert_eq!(file_column("share", "Docs/a.txt", Some("Ignored"), "Shared with a link"), "Docs/a.txt");
+        assert_eq!(file_column("upload", "", Some("Ignored"), "Uploaded"), "");
+        assert_eq!(entry_icon("mkdir", "Docs", None, false), EntryIcon::Folder);
+        assert_eq!(entry_icon("upload", "Docs/a.txt", None, false), EntryIcon::File);
+        assert_eq!(entry_icon("free-up", "Photos", None, true), EntryIcon::Folder);
         assert!(is_shared_with_me("share", ""));
         assert!(!is_shared_with_me("share", "Docs/a.txt") && !is_shared_with_me("upload", ""));
     }

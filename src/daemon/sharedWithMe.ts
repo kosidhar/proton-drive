@@ -56,7 +56,13 @@ export interface SharedWithMeDeps {
         ProtonDriveClient,
         'iterateInvitations' | 'acceptInvitation' | 'rejectInvitation' | 'leaveSharedNode' | 'iterateSharedWithMeNodeUids' | 'iterateNodes' | 'experimental'
     >;
-    logActivity(entry: { action: 'share'; localRelPath: string; details: string }): void;
+    logActivity(entry: {
+        action: 'share';
+        localRelPath: string;
+        details: string;
+        itemName?: string | null;
+        itemKind?: SharedWithMeKind | null;
+    }): void;
     now(): number;
     // The folder a download goes to: the user's Downloads (the service creates it when it is missing)
     downloadsDir(): Promise<string>;
@@ -212,9 +218,15 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
         }
     }
 
-    const log = (details: string) => {
+    const log = (details: string, item: { name: string | null; kind: SharedWithMeKind | null }) => {
         try {
-            deps.logActivity({ action: 'share', localRelPath: '', details });
+            deps.logActivity({
+                action: 'share',
+                localRelPath: '',
+                details,
+                itemName: forLog(item.name),
+                itemKind: item.kind,
+            });
         } catch {
             // The entry is lost; the change stands
         }
@@ -272,25 +284,29 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
     }
 
     // One action on the SDK: its failure becomes a ShareError and nothing is logged for it
-    async function act(op: () => Promise<void>, done: string): Promise<void> {
+    async function act(
+        op: () => Promise<void>,
+        done: string,
+        item: { name: string | null; kind: SharedWithMeKind | null },
+    ): Promise<void> {
         try {
             await op();
         } catch (e) {
             throw plainError(e);
         }
-        log(done);
+        log(done, item);
     }
 
-    // The name of an invitation, for the log; a lookup that fails leaves the entry unnamed
-    async function invitationName(invitationUid: string): Promise<string | null> {
+    // The name and kind of an invitation, for the log; a lookup that fails leaves the entry unnamed (#493)
+    async function invitationInfo(invitationUid: string): Promise<{ name: string | null; kind: SharedWithMeKind | null }> {
         try {
             for await (const i of sdk.iterateInvitations()) {
-                if (i.uid === invitationUid) return nameOf(i.node.name);
+                if (i.uid === invitationUid) return { name: nameOf(i.node.name), kind: kindOf(i.node) };
             }
         } catch {
             // Unnamed
         }
-        return null;
+        return { name: null, kind: null };
     }
 
     return {
@@ -304,13 +320,13 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
         },
 
         async accept(invitationUid) {
-            const name = await invitationName(invitationUid);
-            await act(() => sdk.acceptInvitation(invitationUid), `Accepted an invitation to ${forLog(name)}`);
+            const info = await invitationInfo(invitationUid);
+            await act(() => sdk.acceptInvitation(invitationUid), `Accepted an invitation to ${forLog(info.name)}`, info);
         },
 
         async decline(invitationUid) {
-            const name = await invitationName(invitationUid);
-            await act(() => sdk.rejectInvitation(invitationUid), `Declined an invitation to ${forLog(name)}`);
+            const info = await invitationInfo(invitationUid);
+            await act(() => sdk.rejectInvitation(invitationUid), `Declined an invitation to ${forLog(info.name)}`, info);
         },
 
         async leave(uid) {
@@ -321,7 +337,7 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
                 throw plainError(e);
             }
             if (!item?.canLeave) throw new ShareError("You can't leave this item: it is shared through a folder, or can't be read");
-            await act(() => sdk.leaveSharedNode(uid), `Left ${forLog(item.name)}`);
+            await act(() => sdk.leaveSharedNode(uid), `Left ${forLog(item.name)}`, { name: item.name, kind: item.kind });
         },
 
         async openUrl(uid) {
@@ -403,7 +419,7 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
                 bytesToCome -= size;
                 downloading.delete(temp);
             }
-            log(`Downloaded ${forLog(name)} to Downloads`);
+            log(`Downloaded ${forLog(name)} to Downloads`, { name, kind: 'file' });
             return { path: placed! };
         },
     };
