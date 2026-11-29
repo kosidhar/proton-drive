@@ -16,6 +16,7 @@ pre-release.
 ### Fixed
 
 - Cinnamon's Nemo extension now asks the daemon for each file's real sync state and configured sync folder (and follows live updates) instead of marking every file under `~/ProtonDrive` as synchronized (#530).
+- Releases now attach the matching Arch `PKGBUILD` alongside the tarball, and the `PKGBUILD` lists only `x86_64` (#535).
 
 ## [0.1.3] - 2026-11-26
 
