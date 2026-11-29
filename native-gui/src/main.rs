@@ -556,7 +556,7 @@ fn move_action_label(action: &str) -> Option<&'static str> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ActivityRecord {
     /// The daemon's id for the entry: what an opened row is known by (none from a cache written before it was kept)
@@ -567,12 +567,21 @@ struct ActivityRecord {
     action: String,
     local_rel_path: String,
     details: String,
+    /// Structured item name and kind for items outside the sync folder (e.g. Shared with me, #493)
+    #[serde(default)]
+    item_name: Option<String>,
+    #[serde(default)]
+    item_kind: Option<String>,
 }
 
-/// Activity's search: the path or the details hold the query, whatever the case; an empty query matches everything.
+/// Activity's search: the path, structured item name, or the details hold the query, whatever the case; an empty query
+/// matches everything.
 fn activity_matches(act: &ActivityRecord, query: &str) -> bool {
     let query = query.trim().to_lowercase();
-    query.is_empty() || act.local_rel_path.to_lowercase().contains(&query) || act.details.to_lowercase().contains(&query)
+    query.is_empty()
+        || act.local_rel_path.to_lowercase().contains(&query)
+        || act.item_name.as_deref().is_some_and(|n| n.to_lowercase().contains(&query))
+        || act.details.to_lowercase().contains(&query)
 }
 
 /// What the daemon's control socket answers to an availability action.
@@ -2625,14 +2634,19 @@ impl ProtonDriveNativeApp {
                                 kind,
                                 activity::ActivityKind::RemovedLocally | activity::ActivityKind::FreedUp | activity::ActivityKind::Hidden
                             );
-                            let is_folder_act = act.action == "mkdir" || taken_away && !act.local_rel_path.contains('.');
                             // Its path, or the name of an item shared with the account, which has none
-                            let file_text = activity::file_column(&act.action, &act.local_rel_path, &act.details);
-                            // Phosphor's folder (orange, as Shared's, or grey once taken away) or file
-                            let (icon, icon_color) = match (is_folder_act, taken_away) {
-                                (true, false) => (icons::FOLDER, FOLDER_ICON()),
-                                (true, true) => (icons::FOLDER, TEXT_MUTED()),
-                                (false, _) => (icons::FILE, TEXT_MUTED()),
+                            let file_text =
+                                activity::file_column(&act.action, &act.local_rel_path, act.item_name.as_deref(), &act.details);
+                            // Phosphor's folder (orange, as Shared's, or grey once taken away), doc/sheet, or file (#493)
+                            let (icon, icon_color) = match (
+                                activity::entry_icon(&act.action, &act.local_rel_path, act.item_kind.as_deref(), taken_away),
+                                taken_away,
+                            ) {
+                                (activity::EntryIcon::Folder, false) => (icons::FOLDER, FOLDER_ICON()),
+                                (activity::EntryIcon::Folder, true) => (icons::FOLDER, TEXT_MUTED()),
+                                (activity::EntryIcon::Doc, _) => (icons::DOC, TEXT_MUTED()),
+                                (activity::EntryIcon::Sheet, _) => (icons::SHEET, TEXT_MUTED()),
+                                (activity::EntryIcon::File, _) => (icons::FILE, TEXT_MUTED()),
                             };
                             ui.painter().text(
                                 egui::pos2(r_file_x + 9.0, cy),
@@ -2748,7 +2762,8 @@ impl ProtonDriveNativeApp {
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let file_text = activity::file_column(&act.action, &act.local_rel_path, &act.details);
+                let file_text =
+                    activity::file_column(&act.action, &act.local_rel_path, act.item_name.as_deref(), &act.details);
                 ui.add(egui::Label::new(RichText::new(file_text).size(13.0).strong().color(TEXT_PRIMARY())).wrap());
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&act.details).size(12.5).color(TEXT_MUTED())).wrap());
@@ -7006,6 +7021,7 @@ mod tests {
             action: action.into(),
             local_rel_path: path.into(),
             details: details.into(),
+            ..Default::default()
         };
         h.app.activities = vec![
             record(1, "delete-local", "Photos", "Freed up space (removed the local copies; kept in Proton Drive)"),
@@ -7072,6 +7088,7 @@ mod tests {
             action: "share".into(),
             local_rel_path: path.into(),
             details: details.into(),
+            ..Default::default()
         };
         h.app.activities = vec![
             record(1, "", "Downloaded Report.pdf to Downloads"),
@@ -7100,6 +7117,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // #493: structured itemName and itemKind render the right name (regardless of details wording) and icon
+    #[test]
+    fn shared_with_me_activity_uses_structured_name_and_folder_icon() {
+        let dir = std::env::temp_dir().join(format!("pd-activity-swm-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Trip photos")).unwrap();
+        let mut h = Harness::new();
+        h.app.tab = NavTab::Activity;
+        h.app.status.sync_dir = dir.to_string_lossy().into_owned();
+        let swm = |id: u64, item_name: &str, item_kind: &str, details: &str| ActivityRecord {
+            id: Some(id),
+            timestamp: id,
+            action: "share".into(),
+            local_rel_path: String::new(),
+            details: details.into(),
+            item_name: Some(item_name.into()),
+            item_kind: Some(item_kind.into()),
+        };
+        h.app.activities = vec![
+            swm(1, "Trip photos", "folder", "Custom wording without sentence prefix"),
+            swm(2, "Roadmap", "doc", "Declined an invitation to Roadmap"),
+            swm(3, "Budget", "sheet", "Accepted an invitation to Budget"),
+            swm(4, "Design review", "folder", "Left Design review"),
+            swm(5, "Report.pdf", "file", "Downloaded Report.pdf to Downloads"),
+        ];
+        // Activity search matches structured item_name even when details wording doesn't repeat it
+        assert!(activity_matches(&h.app.activities[0], "trip photos"));
+        h.frames(2);
+        let icon_beside = |name: &str, glyph: &str| {
+            let rect = h.text_rect(name).unwrap_or_else(|| panic!("row for {name} not painted"));
+            h.texts(|t| t.galley.text() == glyph)
+                .into_iter()
+                .find(|t| (t.visual_bounding_rect().center().y - rect.center().y).abs() < 4.0 && t.visual_bounding_rect().right() <= rect.left())
+        };
+        assert!(icon_beside("Trip photos", icons::FOLDER).is_some(), "accepted shared folder shows folder icon");
+        assert!(icon_beside("Design review", icons::FOLDER).is_some(), "left shared folder shows folder icon");
+        assert!(icon_beside("Roadmap", icons::DOC).is_some(), "shared doc shows doc icon");
+        assert!(icon_beside("Budget", icons::SHEET).is_some(), "shared sheet shows sheet icon");
+        assert!(icon_beside("Report.pdf", icons::FILE).is_some(), "downloaded shared file shows file icon");
+
+        // Clicking a shared folder still offers no Show in Files or Open even when sync_dir has a same-named folder
+        h.click(h.text_at("Trip photos").unwrap());
+        h.frames(2);
+        assert!(h.app.expanded_activity.as_ref().is_some_and(|e| e.show.is_none() && e.open.is_none()));
+        assert!(h.text_at("Show in Files").is_none());
+        assert!(h.text_at("Open").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn activity_has_its_own_search_and_no_stat_cards() {
         let mut h = Harness::new();
@@ -7111,6 +7177,7 @@ mod tests {
             action: "upload".into(),
             local_rel_path: path.into(),
             details: details.into(),
+            ..Default::default()
         };
         h.app.activities = vec![record("Docs/Report.pdf", "Uploaded 2 MB"), record("Music/song.mp3", "Uploaded in Q3 report run")];
         h.frames(2);
@@ -7193,6 +7260,7 @@ mod tests {
                 local_rel_path: "Docs/notes.md".into(),
                 details: "Uploaded to Proton Drive (2.4 KB)".into(),
                 timestamp: now - 120_000,
+                ..Default::default()
             },
             ActivityRecord {
                 id: Some(2),
@@ -7200,6 +7268,7 @@ mod tests {
                 local_rel_path: long_path.into(),
                 details: "Downloaded from Proton Drive (14.2 MB)".into(),
                 timestamp: now - 3_600_000,
+                ..Default::default()
             },
         ];
         h.app.activities = records.clone();
@@ -14647,6 +14716,7 @@ mod tests {
             local_rel_path: "Docs/notes.md".into(),
             details: "Uploaded to Proton Drive".into(),
             timestamp: (home::now_ms() - 60_000) as u64,
+            ..Default::default()
         }];
         h.frames(3);
 
@@ -14915,6 +14985,7 @@ mod tests {
             action: action.into(),
             local_rel_path: path.into(),
             details: String::new(),
+            ..Default::default()
         };
         h.app.activities = vec![record(1, "mkdir", "Docs"), record(2, "upload", "Docs/a.pdf")];
         h.frames(2);
@@ -16401,6 +16472,7 @@ mod tests {
             action: "mkdir".into(),
             local_rel_path: "Docs/NewFolder".into(),
             details: String::new(),
+            ..Default::default()
         }];
         h.frames(3);
         let pill = h.text_at("+ Folder created").expect("Folder created pill");

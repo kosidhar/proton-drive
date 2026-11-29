@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -8,8 +9,9 @@ import { MemberRole, NodeType } from '@protontech/drive-sdk';
 
 import { ShareError } from '../src/daemon/shareService';
 import { resolveDownloadsDir } from '../src/daemon/downloadsDir';
-import { createSharedWithMeService, downloadNames, redactingLogger } from '../src/daemon/sharedWithMe';
+import { createSharedWithMeService, downloadNames, redactingLogger, type SharedWithMeDeps } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
+import { SyncStateDatabase } from '../src/sync/syncStateDb';
 
 const DOC = 'application/vnd.proton.doc';
 const SHEET = 'application/vnd.proton.sheet';
@@ -63,7 +65,7 @@ function make(
     } = {},
 ) {
     const calls: Array<[string, ...unknown[]]> = [];
-    const logs: Array<{ action: string; localRelPath: string; details: string }> = [];
+    const logs: Array<Parameters<SharedWithMeDeps['logActivity']>[0]> = [];
     const nodes = opts.nodes ?? [];
     const sdk: any = {
         async *iterateInvitations() {
@@ -244,7 +246,62 @@ describe('shared with me: acting', () => {
         await service.decline('i1');
         await service.leave('n1');
         expect(logs.length).toBe(3);
-        for (const l of logs) expect(l.details + l.localRelPath).not.toMatch(/\S+@\S+\.\S+/);
+        for (const l of logs) expect(l.details + l.localRelPath + (l.itemName ?? '')).not.toMatch(/\S+@\S+\.\S+/);
+    });
+
+    // #493: all four shared-with-me entries carry structured itemName and itemKind with an empty localRelPath
+    test('all four shared-with-me actions record itemName and itemKind and keep localRelPath empty', async () => {
+        const dir = tmp();
+        const { service, logs } = make({
+            downloads: dir,
+            invitations: [
+                invitation('i-folder', {}, { name: ok('Trip photos'), type: NodeType.Folder }),
+                invitation('i-doc', {}, { name: ok('Roadmap'), mediaType: 'application/vnd.proton.doc' }),
+            ],
+            nodes: [
+                node('n-folder', { name: ok('Design review'), type: NodeType.Folder }),
+                node('n-file', { name: ok('Report.pdf'), activeRevision: { claimedSize: 10 } }),
+            ],
+        });
+        await service.accept('i-folder');
+        await service.decline('i-doc');
+        await service.leave('n-folder');
+        await service.download('n-file');
+
+        expect(logs).toEqual([
+            { action: 'share', localRelPath: '', details: 'Accepted an invitation to Trip photos', itemName: 'Trip photos', itemKind: 'folder' },
+            { action: 'share', localRelPath: '', details: 'Declined an invitation to Roadmap', itemName: 'Roadmap', itemKind: 'doc' },
+            { action: 'share', localRelPath: '', details: 'Left Design review', itemName: 'Design review', itemKind: 'folder' },
+            { action: 'share', localRelPath: '', details: 'Downloaded Report.pdf to Downloads', itemName: 'Report.pdf', itemKind: 'file' },
+        ]);
+
+        // Persisted in SyncStateDatabase (and migrated cleanly on an older activity_log table)
+        const dbPath = path.join(tmp(), 'legacy.sqlite');
+        const raw = new Database(dbPath);
+        raw.run(`
+            CREATE TABLE activity_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                localRelPath TEXT NOT NULL,
+                details TEXT NOT NULL,
+                bytesTransferred INTEGER NOT NULL DEFAULT 0
+            )
+        `);
+        raw.run(`INSERT INTO activity_log (timestamp, action, localRelPath, details, bytesTransferred) VALUES (1, 'share', '', 'Left Old folder', 0)`);
+        raw.close();
+
+        const stateDb = new SyncStateDatabase(dbPath);
+        for (const entry of logs) {
+            stateDb.logActivity(entry);
+        }
+        const rows = stateDb.listActivity(10);
+        expect(rows[0]).toMatchObject({ action: 'share', localRelPath: '', itemName: 'Report.pdf', itemKind: 'file' });
+        expect(rows[1]).toMatchObject({ action: 'share', localRelPath: '', itemName: 'Design review', itemKind: 'folder' });
+        expect(rows[2]).toMatchObject({ action: 'share', localRelPath: '', itemName: 'Roadmap', itemKind: 'doc' });
+        expect(rows[3]).toMatchObject({ action: 'share', localRelPath: '', itemName: 'Trip photos', itemKind: 'folder' });
+        expect(rows[4]).toMatchObject({ action: 'share', localRelPath: '', details: 'Left Old folder', itemName: null, itemKind: null });
+        stateDb.close();
     });
 });
 
@@ -268,6 +325,7 @@ describe('shared with me: download', () => {
         const { service, logs } = make({ nodes: [file('n1', 'from ann@proton.me.txt')] });
         await service.download('n1');
         expect(logs[0]!.details).toBe('Downloaded from an address to Downloads');
+        expect(logs[0]!.itemName).toBe('from an address');
     });
 
     test('a taken name gets (1), (2): an existing file is never overwritten', async () => {

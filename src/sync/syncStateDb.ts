@@ -81,6 +81,8 @@ export interface NewConflict {
     conflictCopyPath?: string | null;
 }
 
+export type ActivityItemKind = 'file' | 'folder' | 'doc' | 'sheet';
+
 export interface ActivityRecord {
     id: number;
     timestamp: number;
@@ -102,6 +104,9 @@ export interface ActivityRecord {
     localRelPath: string;
     details: string;
     bytesTransferred: number;
+    // Structured name and kind for items outside the sync folder (e.g. Shared with me, #493)
+    itemName?: string | null;
+    itemKind?: ActivityItemKind | null;
 }
 
 export interface SyncSettings {
@@ -243,9 +248,18 @@ export class SyncStateDatabase {
                 action TEXT NOT NULL,
                 localRelPath TEXT NOT NULL,
                 details TEXT NOT NULL,
-                bytesTransferred INTEGER NOT NULL DEFAULT 0
+                bytesTransferred INTEGER NOT NULL DEFAULT 0,
+                itemName TEXT,
+                itemKind TEXT
             )
         `);
+        const activityCols = this.db.query('PRAGMA table_info(activity_log)').all() as Array<{ name: string }>;
+        if (!activityCols.some((c) => c.name === 'itemName')) {
+            this.db.run('ALTER TABLE activity_log ADD COLUMN itemName TEXT');
+        }
+        if (!activityCols.some((c) => c.name === 'itemKind')) {
+            this.db.run('ALTER TABLE activity_log ADD COLUMN itemKind TEXT');
+        }
 
         this.db.run(`
             CREATE TABLE IF NOT EXISTS settings (
@@ -942,11 +956,13 @@ export class SyncStateDatabase {
         localRelPath: string;
         details: string;
         bytesTransferred?: number;
+        itemName?: string | null;
+        itemKind?: ActivityItemKind | null;
     }): void {
         this.db
             .query(`
-                INSERT INTO activity_log (timestamp, action, localRelPath, details, bytesTransferred)
-                VALUES ($timestamp, $action, $localRelPath, $details, $bytesTransferred)
+                INSERT INTO activity_log (timestamp, action, localRelPath, details, bytesTransferred, itemName, itemKind)
+                VALUES ($timestamp, $action, $localRelPath, $details, $bytesTransferred, $itemName, $itemKind)
             `)
             .run({
                 $timestamp: Date.now(),
@@ -954,6 +970,8 @@ export class SyncStateDatabase {
                 $localRelPath: entry.localRelPath,
                 $details: entry.details,
                 $bytesTransferred: entry.bytesTransferred ?? 0,
+                $itemName: entry.itemName ?? null,
+                $itemKind: entry.itemKind ?? null,
             });
 
         // Keep last 500 activity log entries
