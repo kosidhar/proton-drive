@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import { LogLevel } from '@protontech/drive-sdk/telemetry';
 
+import { createStandaloneSyncEngine } from '../src/cli/main';
 import { activityLogLine, wireSyncLogging } from '../src/daemon/daemonServer';
 import { getConfig } from '../src/sdk/config';
 import { maskedLogRecord, maskEmails } from '../src/sdk/telemetry/logMasking';
@@ -70,6 +71,35 @@ describe('the daemon log file', () => {
 
     test('activityLogLine', () => {
         expect(activityLogLine({ action: 'download', localRelPath: 'a b/c', details: 'Downloaded' })).toBe('download a b/c: Downloaded');
+    });
+
+    // #188: standalone CLI sync and conflicts resolve log engine decisions under [sync] just like the daemon
+    test('standalone CLI sync engine wires [sync] logging and activity decisions to the log file (#188)', async () => {
+        const dir = tempDir();
+        const t = initTelemetry({ logDir: dir, logLevel: LogLevel.INFO, sdkLogLevel: LogLevel.WARNING, enableConsoleLog: false, enableMetrics: false } as never);
+        const stateDb = new SyncStateDatabase(path.join(dir, 'state.sqlite'));
+        const engine = createStandaloneSyncEngine(
+            {
+                sdk: {} as never,
+                eventsManager: {} as never,
+                auth: { isLoggedIn: () => true } as never,
+                config: { appDir: dir } as never,
+                getLogger: (name: string) => t.telemetry.getLogger(name) as never,
+            },
+            stateDb,
+        );
+        expect(engine).toBeDefined();
+        (engine as unknown as { logger: { info(msg: string): void } }).logger.info('Standalone engine decision');
+        stateDb.logActivity({ action: 'upload', localRelPath: 'Docs/cli.txt', details: 'Uploaded from standalone CLI' });
+        await t.flush();
+        stateDb.close();
+        const text = readFileSync(path.join(dir, 'proton-drive.log'), 'utf8');
+        expect(text).toContain('INFO [sync] Standalone engine decision');
+        expect(text).toContain('INFO [sync] upload Docs/cli.txt: Uploaded from standalone CLI');
+
+        // Every engine constructed in src/cli/main.ts goes through createStandaloneSyncEngine
+        const cliSrc = readFileSync(path.resolve(import.meta.dir, '../src/cli/main.ts'), 'utf8');
+        expect(cliSrc.match(/new ProtonDriveSyncEngine\(/g)?.length).toBe(1);
     });
 });
 
