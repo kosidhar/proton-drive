@@ -167,13 +167,15 @@ fi
 
 has() { case " $FORMATS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-# ---- 1. Portable .tar.gz + universal install.sh ----
+# ---- 1. Portable .tar.gz + universal install.sh + Arch PKGBUILD ----
 if has tar; then
   mkdir -p "$WORK/tar"
   cp -R "$STAGE/usr" "$WORK/tar/$BASENAME"
   install -Dm755 "$HERE/install.sh" "$WORK/tar/$BASENAME/install.sh"
   tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
   echo "wrote $DIST/$BASENAME.tar.gz"
+  install -m644 "$HERE/arch/PKGBUILD" "$DIST/PKGBUILD"
+  echo "wrote $DIST/PKGBUILD"
 fi
 
 # ---- 2. .deb and .rpm (via nfpm, auto-downloaded if missing) ----
