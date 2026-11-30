@@ -25,15 +25,21 @@ files. If one does, block it (see [Apps that download many files](#apps-that-dow
 **Files you change sync both ways,** usually within seconds. When the same file changed on both sides, both versions
 are kept, so nothing is overwritten.
 
-**Symbolic links aren't synced.** Any symlink inside the sync folder is skipped: it is never uploaded, and downloads
-never follow it. The link, and what it points to, are left as they are.
+**Symbolic links aren't synced.** Any symlink inside the sync folder is skipped: it is never uploaded, downloads never
+follow it, and it gets no status icon. The link, and what it points to, are left as they are.
 
 If an earlier version synced a folder or file through a link, its copy in Proton Drive is left as it was, and no longer
-syncs: changes made through the link aren't uploaded, and removing the link deletes nothing in Proton Drive. To sync it
-again, remove the link, or replace it with a real folder: Proton Drive's copy then comes down into its place, as
-anything not on this computer yet does (in the virtual drive it shows as online only), and nothing is deleted. What the
-link points to is never touched, so anything you changed through it is only there: copy it in if you want it in Proton
-Drive. A file that differs from Proton Drive's copy is kept as both versions.
+syncs: changes made through the link aren't uploaded.
+
+- **Plain folder:** removing the link deletes nothing in Proton Drive. To sync that folder or file again, remove the
+  link, or put a real folder in its place: Proton Drive's copy then comes down into it, as anything not on this
+  computer yet does, and nothing is deleted. What the link points to is never touched, so anything you changed through
+  it is only there: copy it in if you want it in Proton Drive. A file that differs from Proton Drive's copy is kept as
+  both versions.
+- **Virtual drive:** the link is in the drive's hidden store, where you can't see it from the drive. The drive shows
+  Proton Drive's copy in its place, but that can't be opened, and the link can't be removed from the drive yet
+  ([#588](https://github.com/kosidhar/proton-drive/issues/588)). Don't delete that item through the drive: that moves
+  Proton Drive's copy to its trash.
 
 ## Status icons
 
