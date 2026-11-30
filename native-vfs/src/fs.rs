@@ -26,7 +26,7 @@ use crate::events::{self, DriveEvent};
 use crate::inodes::{Inodes, ROOT_INO};
 use crate::listing::{self, Entry, Kind, VOLUME_INFO_CONTENT, VOLUME_INFO_NAME};
 use crate::notices::{Notice, Notices};
-use crate::readers::{classify_open, opener_interrupted, process_comm, Reader};
+use crate::readers::{classify_pid_open, opener_interrupted, process_comm, Reader};
 use crate::trash::{TrashArea, TrashNode};
 use crate::unlinker::Unlinker;
 
@@ -1834,7 +1834,7 @@ impl Filesystem for DriveFs {
             }
             // Anything else changes the file as it is in the cloud, which must be here first
             Some(Node::Online(_)) => {
-                if classify_open(&process_comm(req.pid()).unwrap_or_default(), 0) == Reader::Background {
+                if classify_pid_open(req.pid(), 0) == Reader::Background {
                     return reply.error(Errno::EACCES);
                 }
                 let tid = req.pid();
@@ -2080,8 +2080,7 @@ impl Filesystem for DriveFs {
         }
         // Who is opening comes first: a background reader or a sniff mustn't even refresh the listing. An opener whose
         // comm can't be read counts as an app
-        let comm = process_comm(req.pid()).unwrap_or_default();
-        match classify_open(&comm, flags.0) {
+        match classify_pid_open(req.pid(), flags.0) {
             Reader::Background | Reader::Sniff => {
                 // The cached listing, however old, says whether the file is there at all; without one, it is
                 // refused all the same

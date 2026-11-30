@@ -10,7 +10,7 @@ pub enum Reader {
 }
 
 /// Thumbnailers and indexers, by the start of their comm (which the kernel cuts to 15 bytes).
-const BACKGROUND_COMMS: [&str; 15] = [
+const BACKGROUND_COMMS: [&str; 18] = [
     "glycin-thumbnai",
     "gdk-pixbuf-thum",
     "gst-video-thumb",
@@ -26,25 +26,83 @@ const BACKGROUND_COMMS: [&str; 15] = [
     "localsearch-ext",
     "tracker-miner-f",
     "tracker-extract",
+    // KDE Plasma: baloo_file, baloo_file_extractor (baloo_file_extr), baloo_filemetadata_temp_extractor (baloo_filemetad),
+    // and direct kio_thumbnail (#534)
+    "baloo_file",
+    "kio_thumbnail",
+    // Xfce (and LXQt): Tumbler thumbnailer daemon (#534)
+    "tumblerd",
 ];
 
+/// Generic KIO worker binaries (KDE Plasma 6 `kioworker` and Plasma 5 `kioslave5`): they run both background
+/// thumbnailers (`thumbnail.so` / `thumbnail`) and real user file operations (`file.so` in Dolphin), so only workers
+/// running the thumbnail protocol count as background readers (#534).
+const KIO_WORKER_COMMS: [&str; 2] = ["kioworker", "kioslave5"];
+
+#[cfg(test)]
 pub fn classify_open(comm: &str, flags: i32) -> Reader {
+    classify_open_with_cmdline(comm, None, flags)
+}
+
+/// Like `classify_open`, also checking `/proc/<tgid>/cmdline` for KDE's shared KIO worker binaries (`kioworker` /
+/// `kioslave5`) so thumbnail workers don't download online-only files while Dolphin's `file` workers still do (#534).
+pub fn classify_open_with_cmdline(comm: &str, cmdline: Option<&[u8]>, flags: i32) -> Reader {
     if flags & libc::O_NOATIME != 0 {
         Reader::Sniff
-    } else if BACKGROUND_COMMS.iter().any(|prefix| comm.starts_with(prefix)) {
+    } else if BACKGROUND_COMMS.iter().any(|prefix| comm.starts_with(prefix))
+        || (KIO_WORKER_COMMS.contains(&comm) && cmdline.is_some_and(is_kio_thumbnailer))
+    {
         Reader::Background
     } else {
         Reader::App
     }
 }
 
+/// Whether a `kioworker` / `kioslave5` NUL-separated `/proc/<pid>/cmdline` is running KDE's thumbnail protocol.
+fn is_kio_thumbnailer(cmdline: &[u8]) -> bool {
+    cmdline.split(|&b| b == 0).skip(1).any(|arg| {
+        arg == b"thumbnail"
+            || arg == b"thumbnail.so"
+            || arg.ends_with(b"/thumbnail.so")
+            || arg == b"kio_thumbnail.so"
+            || arg.ends_with(b"/kio_thumbnail.so")
+    })
+}
+
+/// Classify an open by the caller's thread id and open flags. Reads `/proc/<tgid>/cmdline` only when the process's
+/// `comm` is a shared KDE KIO worker (`kioworker` / `kioslave5`). An unreadable process counts as an app.
+pub fn classify_pid_open(tid: u32, flags: i32) -> Reader {
+    if flags & libc::O_NOATIME != 0 {
+        return Reader::Sniff;
+    }
+    let Some(tgid) = process_tgid(tid) else {
+        return Reader::App;
+    };
+    let Some(comm) = tgid_comm(tgid) else {
+        return Reader::App;
+    };
+    let cmdline = if KIO_WORKER_COMMS.contains(&comm.as_str()) {
+        std::fs::read(format!("/proc/{tgid}/cmdline")).ok()
+    } else {
+        None
+    };
+    classify_open_with_cmdline(&comm, cmdline.as_deref(), flags)
+}
+
+fn process_tgid(tid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    status.lines().find_map(|l| l.strip_prefix("Tgid:"))?.trim().parse().ok()
+}
+
+fn tgid_comm(tgid: u32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{tgid}/comm")).ok()?;
+    Some(comm.trim_end_matches('\n').to_string())
+}
+
 /// The comm of the process a thread belongs to: the kernel gives the opener's thread id, and a thread's own comm can
 /// be anything (a thumbnailer's worker threads are named after their job).
 pub fn process_comm(tid: u32) -> Option<String> {
-    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
-    let tgid: u32 = status.lines().find_map(|l| l.strip_prefix("Tgid:"))?.trim().parse().ok()?;
-    let comm = std::fs::read_to_string(format!("/proc/{tgid}/comm")).ok()?;
-    Some(comm.trim_end_matches('\n').to_string())
+    tgid_comm(process_tgid(tid)?)
 }
 
 /// Whether the opener has given up waiting: its thread has a signal pending, unblocked, that ends it or makes it stop
@@ -97,6 +155,37 @@ mod tests {
         assert_eq!(classify_open("glycin-thumbnai", libc::O_RDONLY), Reader::Background);
         assert_eq!(classify_open("localsearch-3", libc::O_RDONLY), Reader::Background);
         assert_eq!(classify_open("tracker-extract", libc::O_RDONLY), Reader::Background);
+        // KDE Plasma (Baloo, KIO thumbnailer) and Xfce (Tumbler) (#534)
+        for comm in ["baloo_file", "baloo_file_extr", "baloo_filemetad", "kio_thumbnail", "tumblerd"] {
+            assert_eq!(classify_open(comm, libc::O_RDONLY), Reader::Background, "{comm}");
+        }
+        // User-invoked CLI / file manager tools stay ordinary apps
+        assert_eq!(classify_open("balooctl", libc::O_RDONLY), Reader::App);
+        assert_eq!(classify_open("dolphin", libc::O_RDONLY), Reader::App);
+        assert_eq!(classify_open("thunar", libc::O_RDONLY), Reader::App);
+    }
+
+    #[test]
+    fn kio_workers_are_background_only_when_running_the_thumbnail_protocol() {
+        let plasma6_thumb = b"/usr/lib/kf6/kioworker\0/usr/lib/qt6/plugins/kf6/kio/thumbnail.so\0thumbnail\0\0local:/run/user/1000/dolphin.socket\0";
+        let plasma5_thumb = b"/usr/lib/x86_64-linux-gnu/libexec/kf5/kioslave5\0/usr/lib/x86_64-linux-gnu/qt5/plugins/kf5/kio/thumbnail.so\0thumbnail\0\0local:/run/user/1000/dolphin.socket\0";
+        let plasma5_short = b"/usr/lib/kf5/kioslave5\0thumbnail\0local:/run/user/1000/dolphin.socket\0";
+        let plasma6_kio_thumb_so = b"/usr/lib/kf6/kioworker\0/usr/lib/qt6/plugins/kf6/kio/kio_thumbnail.so\0\0local:/run/user/1000/dolphin.socket\0";
+        assert_eq!(classify_open_with_cmdline("kioworker", Some(plasma6_thumb), libc::O_RDONLY), Reader::Background);
+        assert_eq!(classify_open_with_cmdline("kioslave5", Some(plasma5_thumb), libc::O_RDONLY), Reader::Background);
+        assert_eq!(classify_open_with_cmdline("kioslave5", Some(plasma5_short), libc::O_RDONLY), Reader::Background);
+        assert_eq!(classify_open_with_cmdline("kioworker", Some(plasma6_kio_thumb_so), libc::O_RDONLY), Reader::Background);
+
+        // Dolphin copy/move uses the same kioworker/kioslave5 binary with file.so: must still download as an App
+        let dolphin_file = b"/usr/lib/kf6/kioworker\0/usr/lib/qt6/plugins/kf6/kio/file.so\0file\0\0local:/run/user/1000/dolphin.socket\0";
+        let dolphin_file_in_thumb_dir = b"/usr/lib/kf6/kioworker\0/usr/lib/qt6/plugins/kf6/kio/file.so\0file\0/home/u/thumbnail/pic.jpg\0";
+        assert_eq!(classify_open_with_cmdline("kioworker", Some(dolphin_file), libc::O_RDONLY), Reader::App);
+        assert_eq!(classify_open_with_cmdline("kioslave5", Some(dolphin_file), libc::O_RDONLY), Reader::App);
+        assert_eq!(classify_open_with_cmdline("kioworker", Some(dolphin_file_in_thumb_dir), libc::O_RDONLY), Reader::App);
+        assert_eq!(classify_open_with_cmdline("kioworker", None, libc::O_RDONLY), Reader::App);
+        assert_eq!(classify_open_with_cmdline("kioworker", Some(b""), libc::O_RDONLY), Reader::App);
+        // An ordinary app whose argument happens to be "thumbnail" is never misclassified
+        assert_eq!(classify_open_with_cmdline("cat", Some(b"cat\0thumbnail\0"), libc::O_RDONLY), Reader::App);
     }
 
     #[test]
