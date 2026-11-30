@@ -333,7 +333,8 @@ export async function startSyncDaemon(options: {
     // Called only through the control socket (POST /remote/mkdir), never from the TCP API
     const makeRemoteFolder = async (parentPath: string, name: string) => {
         const parentNode = await runtime.paths.getNode(parentPath, [PathType.MyFiles, PathType.SharedWithMe, PathType.Devices]);
-        const created = await runtime.sdk.createFolder(parentNode, name);
+        // A change to Proton Drive the sync engine is told of, as of one of its own (see changingProtonDrive)
+        const created = await engine.changingProtonDrive(() => runtime.sdk.createFolder(parentNode, name));
         remoteListCache.delete(parentPath);
         void fetchRemotePathItems(parentPath).catch(() => {});
         return { uid: created.uid, name: getName(created) };

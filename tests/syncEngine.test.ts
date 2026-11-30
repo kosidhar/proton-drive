@@ -17807,6 +17807,474 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
         });
     });
 
+    describe('subfolder listings are fetched ahead, and acted on in the pass\'s own order', () => {
+        // A show of 12 episodes, each its own folder with one small file, as Jellyfin's art is
+        const show = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`Show/E${String(i).padStart(2, '0')}/art.jpg`, `art ${i}`]));
+        const engineFor = (d: ReturnType<typeof makeMockDrive>, ahead?: number, now?: () => { wall: number; monotonic: number }) =>
+            new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                moveToDesktopTrash: async () => false,
+                settle: { quietMs: 0 },
+                ...(ahead === undefined && now === undefined ? {} : { listingsAhead: { count: ahead, now } }),
+            });
+        // Each listing takes a turn of the event loop (or `delayMs`); the most at once is counted, and each folder asked for
+        const countListings = (d: ReturnType<typeof makeMockDrive>, delayMs = 5) => {
+            const list = (d.sdk as any).iterateFolderChildren.bind(d.sdk);
+            const seen = { asked: 0, done: 0, inFlight: 0, most: 0, listed: [] as string[] };
+            (d.sdk as any).iterateFolderChildren = async function* (parent: any) {
+                seen.asked += 1;
+                seen.inFlight += 1;
+                seen.most = Math.max(seen.most, seen.inFlight);
+                seen.listed.push(typeof parent === 'string' ? parent : parent.uid);
+                try {
+                    await Bun.sleep(delayMs);
+                    yield* list(parent);
+                } finally {
+                    seen.inFlight -= 1;
+                    seen.done += 1;
+                }
+            };
+            return seen;
+        };
+        const syncing = async (ahead?: number) => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, ahead);
+            for (const [rel, content] of Object.entries(show)) d.add(rel, content);
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow(); // The first pass: every folder here, and synced
+            const seen = countListings(d);
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            return { ...d, engine, local, seen };
+        };
+
+        test('a pass over many small folders lists several at once, and keeps everything synced', async () => {
+            const d = await syncing(4);
+            d.add('Show/E05/new.jpg', 'new art');
+            await d.engine.reconcileNow();
+            expect(d.seen.most).toBeGreaterThan(1);
+            expect(d.seen.most).toBeLessThanOrEqual(5); // 4 ahead, and the one the pass itself waits on
+            expect(await readFile(d.local('Show/E05/new.jpg'), 'utf8')).toBe('new art');
+            for (const [rel, content] of Object.entries(show)) expect(await readFile(d.local(rel), 'utf8')).toBe(content);
+        });
+
+        test('without fetching ahead, one listing at a time', async () => {
+            const d = await syncing(0);
+            await d.engine.reconcileNow();
+            expect(d.seen.most).toBe(1);
+        });
+
+        test('with nothing changed in Proton Drive meanwhile, each folder is listed once a pass, fetched ahead or not', async () => {
+            const d = await syncing(4);
+            await d.engine.reconcileNow();
+            expect(new Set(d.seen.listed).size).toBe(d.seen.listed.length);
+            expect(d.seen.listed.length).toBe(14); // the root, Show and its 12 episodes
+        });
+
+        test('a folder whose listing fails ahead is listed again in its turn; failing then too, it is that folder failing', async () => {
+            const d = await syncing(4);
+            d.add('Show/E07/new.jpg', 'new art');
+            d.add('Show/E09/new.jpg', 'other art');
+            d.failListing.add(d.uid('Show/E07'));
+            await d.engine.reconcileNow();
+            expect(d.seen.listed.filter((uid) => uid === d.uid('Show/E07')).length).toBe(2);
+            expect(await readFile(d.local('Show/E07/art.jpg'), 'utf8')).toBe('art 7'); // never taken for deleted
+            expect(await stat(d.local('Show/E07/new.jpg')).catch(() => null)).toBeNull();
+            expect(await readFile(d.local('Show/E09/new.jpg'), 'utf8')).toBe('other art');
+        });
+
+        test('a rate limit on a listing fetched ahead is not the pass\'s: the folder is listed again in its turn', async () => {
+            const d = await syncing(4);
+            d.add('Show/E07/new.jpg', 'new art');
+            const list = (d.sdk as any).iterateFolderChildren;
+            let limited = 0;
+            (d.sdk as any).iterateFolderChildren = async function* (parent: any) {
+                if ((typeof parent === 'string' ? parent : parent.uid) === d.uid('Show/E07') && limited === 0) {
+                    limited += 1;
+                    throw new RateLimitedError('Too many requests'); // over by the time the pass gets there
+                }
+                yield* list(parent);
+            };
+            await d.engine.reconcileNow();
+            expect(limited).toBe(1);
+            expect(d.engine.getStatus().state).toBe('idle');
+            expect(await readFile(d.local('Show/E07/new.jpg'), 'utf8')).toBe('new art');
+        });
+
+        test('while a change of the engine\'s to Proton Drive is under way, nothing is fetched ahead: it could land unseen', async () => {
+            const d = await syncing(4);
+            let release!: () => void;
+            const underWay = d.engine.changingProtonDrive(() => new Promise<void>((resolve) => (release = resolve)));
+            await d.engine.reconcileNow();
+            expect(d.seen.most).toBe(1);
+            expect(d.seen.listed.length).toBe(14); // each folder once, by the pass itself
+            release();
+            await underWay;
+            d.seen.most = 0;
+            await d.engine.reconcileNow();
+            expect(d.seen.most).toBeGreaterThan(1); // once it is over, they are again
+        });
+
+        test('a folder ignored is not even listed ahead', async () => {
+            const d = await syncing(4);
+            stateDb.updateSettings({ ignorePatterns: ['Show/E03', 'Show/E03/**'] });
+            await d.engine.reconcileNow();
+            expect(d.seen.listed).not.toContain(d.uid('Show/E03'));
+            stateDb.updateSettings({ ignorePatterns: [] });
+        });
+
+        test('only the next few subfolders are fetched ahead, never all of them', async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 4);
+            for (let i = 0; i < 200; i++) d.add(`P/S${String(i).padStart(3, '0')}/f.txt`, `${i}`);
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            d.add('P/S000/new.txt', 'new');
+            const seen = countListings(d, 1);
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => (release = resolve));
+            let entered!: () => void;
+            const inside = new Promise<void>((resolve) => (entered = resolve));
+            const download = (d.sdk as any).getFileRevisionDownloader;
+            (d.sdk as any).getFileRevisionDownloader = async (...args: unknown[]) => {
+                entered();
+                await gate; // the pass held in P/S000
+                return download(...args);
+            };
+            const pass = engine.reconcileNow();
+            await inside;
+            await Bun.sleep(50); // time for any listing asked for to come in
+            const whileInFirst = { asked: seen.asked, done: seen.done };
+            release();
+            await pass;
+            // The root, P and P/S000, which the pass lists itself, and the 4 after P/S000: not P's 200
+            expect(whileInFirst).toEqual({ asked: 7, done: 7 });
+            expect(seen.most).toBeLessThanOrEqual(5);
+            expect(seen.asked).toBe(202); // each listed once in the end
+            expect(await readFile(path.join(engine.localRoot(), 'P/S000/new.txt'), 'utf8')).toBe('new');
+        });
+
+        test('paused: no listing is fetched ahead from then on, and none is still on its way once the pass is over', async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 4);
+            for (let i = 0; i < 60; i++) d.add(`F${String(i).padStart(2, '0')}/f.txt`, `${i}`);
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const seen = countListings(d, 10);
+            const pass = engine.reconcileNow();
+            while (seen.asked < 2) await Bun.sleep(1); // the root's listing, and the 4 after F00 or F00's own
+            stateDb.updateSettings({ paused: true, pausedUntil: null });
+            const askedWhenPaused = seen.asked;
+            await pass;
+            const atEnd = { asked: seen.asked, done: seen.done, inFlight: seen.inFlight };
+            await Bun.sleep(100);
+            expect(askedWhenPaused).toBeLessThanOrEqual(6); // the root, F00 and the 4 after it
+            // At most the listing of F00, which the pass was going into already (as without fetching ahead): none of F05 on
+            expect(seen.listed.slice(askedWhenPaused).filter((uid) => uid !== d.uid('F00'))).toEqual([]);
+            expect(atEnd).toEqual({ asked: atEnd.asked, done: atEnd.asked, inFlight: 0 });
+            expect({ asked: seen.asked, done: seen.done }).toEqual({ asked: atEnd.asked, done: atEnd.done }); // none after it
+            stateDb.updateSettings({ paused: false, pausedUntil: null });
+        });
+
+        test('a pin\'s own sync, which drive changes can reach Proton Drive alongside, lists each folder in its turn', async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 4);
+            for (const [rel, content] of Object.entries(show)) d.add(rel, content);
+            engine.availability.setPin(d.root.uid, null, false);
+            await engine.reconcileNow(); // Show is online-only
+            const seen = countListings(d);
+            await engine.setAvailability('Show', 'pin');
+            expect(seen.listed.length).toBeGreaterThanOrEqual(13); // Show and its 12 episodes
+            expect(seen.most).toBe(1);
+            for (const [rel, content] of Object.entries(show)) {
+                expect(await readFile(path.join(engine.localRoot(), rel), 'utf8')).toBe(content);
+            }
+        });
+
+        // Proton Drive changed (on the web, say) while the pass is busy in A, after it fetched the listings of the folders
+        // after A: `event`, its event comes in then; `later`, none has come in yet, but the pass gets to them 6 s later;
+        // `slept`, the same, but the computer slept for an hour meanwhile, which the monotonic clock doesn't count.
+        // Run without fetching ahead (as before #561) and with: it ends the same way. `afterPass` is how each of `watch`
+        // was the moment the pass was over, before the pass the event asks for: here, recorded, in the remote index.
+        const changedWhileInA = async (
+            ahead: number,
+            how: 'event' | 'later' | 'slept',
+            files: string[],
+            watch: string[],
+            change: (d: ReturnType<typeof makeMockDrive>) => DriveEvent,
+            before?: (d: ReturnType<typeof makeMockDrive>, local: (rel: string) => string) => Promise<void>,
+        ) => {
+            const d = makeMockDrive();
+            const clocks = { wall: 1_700_000_000_000, monotonic: 1_000_000 };
+            const engine = engineFor(d, ahead, () => ({ ...clocks }));
+            for (const rel of files) d.add(rel, path.posix.basename(rel));
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            await before?.(d, local);
+            d.add('A/new.txt', 'new');
+            const seen = countListings(d, 0);
+            let listedBeforeChange: string[] = [];
+            let handled: Promise<void> = Promise.resolve();
+            const download = (d.sdk as any).getFileRevisionDownloader;
+            (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                if (revision.startsWith(d.uid('A/new.txt'))) {
+                    listedBeforeChange = [...seen.listed];
+                    const happened = change(d);
+                    if (how === 'event') {
+                        handled = (engine as any).handleRemoteDriveEvent(happened);
+                        await handled;
+                    } else if (how === 'later') {
+                        clocks.wall += 6000;
+                        clocks.monotonic += 6000;
+                    } else {
+                        clocks.wall += 3_600_000;
+                    }
+                }
+                return download(revision, ...rest);
+            };
+            await engine.reconcileNow();
+            const here = (rel: string) => {
+                try {
+                    lstatSync(local(rel));
+                    return true;
+                } catch {
+                    return false;
+                }
+            };
+            const afterPass = Object.fromEntries(
+                watch.map((rel) => [rel, { here: here(rel), recorded: !!stateDb.getItemByPath(rel), indexed: !!engine.remoteIndex.getByPath(rel) }]),
+            );
+            await handled;
+            while ((engine as any).reconcileRunning) await Bun.sleep(1); // a pass the event asked for
+            const at = async (rel: string) => (await stat(local(rel)).catch(() => null)) !== null;
+            return { d, engine, local, at, listedBeforeChange, afterPass };
+        };
+        const is = (here: boolean) => ({ here, recorded: here, indexed: here });
+        const updated = (nodeUid: string, parentNodeUid: string, isTrashed = false) =>
+            ({ type: DriveEventType.NodeUpdated, nodeUid, parentNodeUid, isTrashed, isShared: false, treeEventScopeId: 'scope-main', eventId: `evt-${nodeUid}` }) as DriveEvent;
+        const moved = (d: ReturnType<typeof makeMockDrive>, rel: string, to: string) => {
+            const node = d.nodes.get(d.uid(rel))!;
+            d.nodes.set(node.uid, { ...node, parentUid: d.uid(to) });
+            return updated(node.uid, d.uid(to));
+        };
+        const trashed = (d: ReturnType<typeof makeMockDrive>, rel: string) => {
+            const node = d.nodes.get(d.uid(rel))!;
+            d.nodes.set(node.uid, { ...node, trashTime: new Date() });
+            return updated(node.uid, node.parentUid!, true);
+        };
+
+        const told = { event: 'its event in', later: 'no event yet, 6 s later', slept: 'no event yet, after an hour asleep' };
+        for (const ahead of [0, 4]) {
+            for (const event of ['event', 'later', 'slept'] as const) {
+                const how = `${ahead ? 'fetched ahead' : 'listed in its turn'}, ${told[event]}`;
+
+                test(`deleted here while off, moved on the web during the pass: not trashed, downloaded where it is now (${how})`, async () => {
+                    const r = await changedWhileInA(ahead, event, ['A/a.txt', 'W/w.txt', 'Z/x.txt', 'Z/keep.txt'], ['W/x.txt', 'Z/x.txt'], (d) => moved(d, 'Z/x.txt', 'W'), async (_d, local) => {
+                        await rm(local('Z/x.txt'));
+                    });
+                    if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z')); // an old listing still shows x
+                    expect(r.afterPass).toEqual({ 'W/x.txt': is(true), 'Z/x.txt': is(false) });
+                    expect(r.d.calls.trashed).toEqual([]);
+                    expect(r.d.nodes.get(r.d.uid('Z/x.txt'))?.trashTime).toBeFalsy();
+                    expect(await readFile(r.local('W/x.txt'), 'utf8')).toBe('x.txt');
+                    expect(await r.at('Z/x.txt')).toBe(false);
+                    expect(await readFile(r.local('Z/keep.txt'), 'utf8')).toBe('keep.txt');
+                });
+
+                test(`moved on the web into a folder the pass reaches first: followed there, never moved back (${how})`, async () => {
+                    const r = await changedWhileInA(ahead, event, ['A/a.txt', 'B/Sub/s.txt', 'Z/x.txt'], ['B/Sub/x.txt', 'Z/x.txt'], (d) => moved(d, 'Z/x.txt', 'B/Sub'));
+                    if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                    expect(r.afterPass).toEqual({ 'B/Sub/x.txt': is(true), 'Z/x.txt': is(false) });
+                    expect(await readFile(r.local('B/Sub/x.txt'), 'utf8')).toBe('x.txt');
+                    expect(await r.at('Z/x.txt')).toBe(false);
+                    expect(stateDb.getItemByPath('B/Sub/x.txt')?.nodeUid).toBe(r.d.uid('Z/x.txt'));
+                    expect(stateDb.getItemByPath('Z/x.txt')).toBeFalsy();
+                    expect(r.engine.remoteIndex.getByUid(r.d.uid('Z/x.txt'))?.relPath).toBe('B/Sub/x.txt');
+                    expect(r.d.nodes.get(r.d.uid('Z/x.txt'))?.parentUid).toBe(r.d.uid('B/Sub'));
+                });
+
+                test(`trashed on the web during the pass: not downloaded again, nor recorded (${how})`, async () => {
+                    const r = await changedWhileInA(ahead, event, ['A/a.txt', 'Z/x.txt', 'Z/keep.txt'], ['Z/x.txt'], (d) => trashed(d, 'Z/x.txt'));
+                    if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                    expect(r.afterPass).toEqual({ 'Z/x.txt': is(false) });
+                    expect(await r.at('Z/x.txt')).toBe(false);
+                    expect(stateDb.getItemByPath('Z/x.txt')).toBeFalsy();
+                    expect(r.engine.remoteIndex.getByPath('Z/x.txt')).toBeNull();
+                    expect(await readFile(r.local('Z/keep.txt'), 'utf8')).toBe('keep.txt');
+                });
+
+                test(`a folder trashed on the web during the pass is not made again here (${how})`, async () => {
+                    const r = await changedWhileInA(ahead, event, ['A/a.txt', 'Z/Y/y.txt', 'Z/keep.txt'], ['Z/Y', 'Z/Y/y.txt'], (d) => trashed(d, 'Z/Y'));
+                    if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                    expect(r.afterPass).toEqual({ 'Z/Y': is(false), 'Z/Y/y.txt': is(false) });
+                    expect(await r.at('Z/Y')).toBe(false);
+                    expect(stateDb.getItemByPath('Z/Y')).toBeFalsy();
+                    expect(stateDb.getItemByPath('Z/Y/y.txt')).toBeFalsy();
+                    expect(r.engine.remoteIndex.getByPath('Z/Y')).toBeNull();
+                    expect(await readFile(r.local('Z/keep.txt'), 'utf8')).toBe('keep.txt');
+                });
+            }
+        }
+
+        // Changed here while the pass is busy in A, after it fetched Z's listing ahead, and sent to Proton Drive at once by
+        // the watcher, with no event come in (Proton Drive's own come every 30 s at best): `change` makes it here and says
+        // what the watcher reports. `afterPass` is how each of `watch` was the moment the pass was over.
+        const changedHereWhileInA = async (
+            ahead: number,
+            change: (local: (rel: string) => string, d: ReturnType<typeof makeMockDrive>, engine: ProtonDriveSyncEngine) => Promise<string[]>,
+            watch: string[],
+        ) => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, ahead);
+            for (const rel of ['A/a.txt', 'Z/F/f.txt', 'Z/keep.txt']) d.add(rel, path.posix.basename(rel));
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            d.add('A/new.txt', 'new');
+            d.calls.downloads.length = 0;
+            const seen = countListings(d, 0);
+            let listedBeforeChange: string[] = [];
+            const download = (d.sdk as any).getFileRevisionDownloader;
+            (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                if (revision.startsWith(d.uid('A/new.txt'))) {
+                    listedBeforeChange = [...seen.listed];
+                    for (const rel of await change(local, d, engine)) await (engine as any).handleLocalFileChange(rel);
+                }
+                return download(revision, ...rest);
+            };
+            await engine.reconcileNow();
+            const afterPass = Object.fromEntries(
+                watch.map((rel) => {
+                    let here = true;
+                    try {
+                        lstatSync(local(rel));
+                    } catch {
+                        here = false;
+                    }
+                    return [rel, { here, recorded: !!stateDb.getItemByPath(rel) }];
+                }),
+            );
+            return { d, engine, local, listedBeforeChange, afterPass };
+        };
+        for (const ahead of [0, 4]) {
+            const how = ahead ? 'fetched ahead' : 'listed in its turn';
+
+            test(`a folder deleted here while the pass is in an earlier folder is trashed, and neither made again nor recorded (${how})`, async () => {
+                const r = await changedHereWhileInA(
+                    ahead,
+                    async (local) => {
+                        await rm(local('Z/F'), { recursive: true });
+                        return ['Z/F'];
+                    },
+                    ['Z/F', 'Z/F/f.txt'],
+                );
+                if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z')); // an old listing still shows F
+                expect(r.d.calls.trashed.flat()).toContain(r.d.uid('Z/F')); // the user's delete
+                expect(r.afterPass).toEqual({ 'Z/F': { here: false, recorded: false }, 'Z/F/f.txt': { here: false, recorded: false } });
+                expect(r.d.calls.downloads).not.toContain('Z/F/f.txt');
+                expect(await readFile(r.local('Z/keep.txt'), 'utf8')).toBe('keep.txt');
+            });
+
+            test(`a folder renamed here while the pass is in an earlier folder is at its new name only, recorded there (${how})`, async () => {
+                const r = await changedHereWhileInA(
+                    ahead,
+                    async (local) => {
+                        await rename(local('Z/F'), local('Z/G'));
+                        return ['Z/F', 'Z/G'];
+                    },
+                    ['Z/F', 'Z/F/f.txt', 'Z/G', 'Z/G/f.txt'],
+                );
+                if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                expect(r.afterPass).toEqual({
+                    'Z/F': { here: false, recorded: false },
+                    'Z/F/f.txt': { here: false, recorded: false },
+                    'Z/G': { here: true, recorded: true },
+                    'Z/G/f.txt': { here: true, recorded: true },
+                });
+                expect(r.d.calls.downloads).not.toContain('Z/F/f.txt');
+                expect(await readFile(r.local('Z/G/f.txt'), 'utf8')).toBe('f.txt');
+            });
+
+            test(`a change made in this process outside the engine, told through changingProtonDrive, is as one of its own (${how})`, async () => {
+                // As the control socket's mkdir is; here Z/F trashed, straight through the SDK: the pass finds it gone there
+                const r = await changedHereWhileInA(
+                    ahead,
+                    async (_local, d, engine) => {
+                        await engine.changingProtonDrive(async () => {
+                            for await (const _ of d.sdk.trashNodes([d.uid('Z/F')])) {
+                                // trashed
+                            }
+                        });
+                        return [];
+                    },
+                    ['Z/F', 'Z/F/f.txt'],
+                );
+                if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                expect(r.afterPass).toEqual({ 'Z/F': { here: false, recorded: false }, 'Z/F/f.txt': { here: false, recorded: false } });
+            });
+        }
+
+        // A deeper tree, 2 ahead: the root's P, Q, R and S, each with 3 subfolders of a file. Q's and R's listings, fetched ahead
+        // as the pass goes into P, are slow (held until `releaseAfterMs`), so the 2 turns are busy and those P's subfolders
+        // fetch ahead wait for one when the pass gets to them, or is paused.
+        const deeper = async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 2);
+            for (const top of ['P', 'Q', 'R', 'S']) for (let i = 0; i < 3; i++) d.add(`${top}/x${i}/f.txt`, `${top}${i}`);
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const list = (d.sdk as any).iterateFolderChildren.bind(d.sdk);
+            const seen = { asked: 0, done: 0, inFlight: 0, listed: [] as string[], onAsk: (_uid: string) => {} };
+            let release!: () => void;
+            const released = new Promise<void>((resolve) => (release = resolve));
+            (d.sdk as any).iterateFolderChildren = async function* (parent: any) {
+                const uid = typeof parent === 'string' ? parent : parent.uid;
+                seen.asked += 1;
+                seen.inFlight += 1;
+                seen.listed.push(uid);
+                seen.onAsk(uid);
+                try {
+                    if (uid === d.uid('Q') || uid === d.uid('R')) await released;
+                    yield* list(parent);
+                } finally {
+                    seen.inFlight -= 1;
+                    seen.done += 1;
+                }
+            };
+            return { d, engine, seen, releaseAfter: (ms: number) => setTimeout(release, ms) };
+        };
+
+        test('a listing still waiting for its turn when the pass gets to its folder is never asked for: each folder listed once', async () => {
+            const { engine, seen, releaseAfter } = await deeper();
+            releaseAfter(50);
+            await engine.reconcileNow();
+            expect(new Set(seen.listed).size).toBe(seen.listed.length);
+            expect(seen.listed.length).toBe(17); // the root, its 4 and their 12
+            for (const top of ['P', 'Q', 'R', 'S']) {
+                for (let i = 0; i < 3; i++) expect(await readFile(path.join(engine.localRoot(), `${top}/x${i}/f.txt`), 'utf8')).toBe(`${top}${i}`);
+            }
+        });
+
+        test('paused with listings waiting for their turn: none of them is asked for, and nothing goes out once the pass is over', async () => {
+            const { d, engine, seen, releaseAfter } = await deeper();
+            let pausedAt = -1;
+            seen.onAsk = (uid) => {
+                if (uid === d.uid('P/x0')) {
+                    stateDb.updateSettings({ paused: true, pausedUntil: null }); // P/x1 and P/x2 wait for a turn
+                    pausedAt = seen.asked;
+                    releaseAfter(50);
+                }
+            };
+            await engine.reconcileNow();
+            const atEnd = { asked: seen.asked, done: seen.done, inFlight: seen.inFlight };
+            await Bun.sleep(100);
+            expect(pausedAt).toBeGreaterThan(0);
+            expect(seen.listed.slice(pausedAt)).toEqual([]); // none asked for once paused
+            expect(atEnd).toEqual({ asked: pausedAt, done: pausedAt, inFlight: 0 }); // Q's and R's in before the pass was over
+            expect({ asked: seen.asked, done: seen.done }).toEqual({ asked: pausedAt, done: pausedAt });
+            stateDb.updateSettings({ paused: false, pausedUntil: null });
+        });
+    });
+
     describe('a file deleted while its folder downloads is never downloaded (#179)', () => {
         const pinning = async () => {
             stateDb.setMeta('driveLayout', 'virtual');
