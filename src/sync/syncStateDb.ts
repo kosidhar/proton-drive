@@ -491,6 +491,13 @@ export class SyncStateDatabase {
             .all() as SyncedItemRecord[];
     }
 
+    // The path of every record, sorted, without the rest of each record
+    getAllItemPaths(): string[] {
+        return (this.db.query('SELECT localRelPath FROM synced_items ORDER BY localRelPath ASC').all() as Array<{ localRelPath: string }>).map(
+            (row) => row.localRelPath,
+        );
+    }
+
     // The top-level names the records are under (the first segment of each path), each once, sorted. Kept until a record
     // is added, removed or moved (every such write goes through this class).
     recordedTopLevelNames(): string[] {
