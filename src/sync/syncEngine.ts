@@ -8435,7 +8435,19 @@ export class ProtonDriveSyncEngine {
     // The availability of an item of My files by its path, for `status <path>`. A path the remote index doesn't hold
     // resolves through its nearest indexed folder only while it exists on this computer (new local items aren't indexed
     // until they are uploaded, ruling R3); otherwise this rejects with `Not in Proton Drive: <path>`.
-    async availabilityOf(relPath: string): Promise<ItemAvailability> {
+    // A symbolic link (or anything inside one) isn't synced, whatever Proton Drive has at its name (#540, #590).
+    async availabilityOf(relPath: string): Promise<ItemAvailability | 'not synced'> {
+        if (relPath !== '') {
+            let link: string | null = null;
+            try {
+                link = this.symlinkIn(relPath);
+            } catch {
+                // Unsafe path: falls through to Not in Proton Drive below
+            }
+            if (link !== null) {
+                return 'not synced';
+            }
+        }
         if (!this.index.getByPath(relPath) && !(await this.existsInSyncFolder(relPath))) {
             throw new Error(`Not in Proton Drive: ${relPath}`);
         }
