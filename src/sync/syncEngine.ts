@@ -110,6 +110,10 @@ const SETTLE_QUIET_MS = 2000;
 // How many local changes are handled at once: enough to keep uploads going, few enough that a large folder copied in
 // doesn't start thousands of hashes and uploads together (#90)
 const LOCAL_CHANGE_CONCURRENCY = 6;
+// How many new files a sync pass downloads at once in one folder: a file Proton Drive has that this computer has neither
+// a copy nor a record of. Each costs round trips before its first byte, so one at a time leaves the connection idle on
+// folders of many small files (a game, a first sync). Everything else in a folder stays one at a time, in its order.
+const NEW_DOWNLOAD_CONCURRENCY = 6;
 const SETTLE_MAX_QUIET_MS = 16_000;
 // A file that never stops changing (a log, say) uploads anyway after this long, and then at most this often
 const SETTLE_MAX_WAIT_MS = 2 * 60_000;
@@ -429,6 +433,8 @@ export class ProtonDriveSyncEngine {
     private roomRefusalLoggedAt: number | null = null;
     // Local changes handled at once, and the look of each path waiting for its turn (see handleLocalFileChange)
     private readonly localChangeSlots: Slots;
+    // New files a sync pass downloads at once (see NEW_DOWNLOAD_CONCURRENCY)
+    private readonly newDownloadSlots: Slots;
     private readonly localWaiting = new Map<string, Promise<void>>();
     // Stopped: changes still waiting for their turn do nothing when it comes
     private stopped = false;
@@ -549,6 +555,8 @@ export class ProtonDriveSyncEngine {
             askWithActions?: typeof sendActionNotification;
             // How many local changes are handled at once (LOCAL_CHANGE_CONCURRENCY; for tests)
             localChangeConcurrency?: number;
+            // How many new files a sync pass downloads at once in one folder (NEW_DOWNLOAD_CONCURRENCY; for tests)
+            newDownloadConcurrency?: number;
             // For tests: when the coalesced state changes go out (see StateEvents)
             stateEventSchedule?: (run: () => void, delayMs: number) => () => void;
             // For tests: how long what is missing while held is taken as known (FILES_MISSING_CACHE_MS; see stillMissing)
@@ -579,6 +587,7 @@ export class ProtonDriveSyncEngine {
         this.index.onFoldersRemoved = (uids) => this.docs.removeInFolders(uids); // #436
         this.policy = new AvailabilityPolicy(this.stateDb.connection, this.index);
         this.localChangeSlots = new Slots(options.localChangeConcurrency ?? LOCAL_CHANGE_CONCURRENCY);
+        this.newDownloadSlots = new Slots(options.newDownloadConcurrency ?? NEW_DOWNLOAD_CONCURRENCY);
         this.stateEvents = new StateEvents(options.stateEventSchedule ? { schedule: options.stateEventSchedule } : {});
         const changed = (relPath: string, subtree: boolean) =>
             subtree ? this.stateEvents.touchSubtree(relPath) : this.stateEvents.touch(relPath);
@@ -8921,63 +8930,117 @@ export class ProtonDriveSyncEngine {
         }
 
         const subFoldersToRecurse: Array<{ node: NodeEntity; relPath: string; newlyCreated: boolean }> = [];
+        // New files being downloaded alongside each other, all done before what comes after them in this folder, and
+        // before the pass is over, however it ends: none is left running after it. Each one's failure is recorded on its
+        // own; the first that would end the pass (offline, a 5xx, a rate limit: see itemFailed) is kept here, no other
+        // starts after it, and it ends the pass once those going are done.
+        const newDownloads: Promise<void>[] = [];
+        let temporaryError: { error: unknown } | null = null;
+        const newDownloadsDone = async (): Promise<void> => {
+            await Promise.allSettled(newDownloads.splice(0));
+            if (temporaryError) {
+                throw temporaryError.error;
+            }
+        };
 
-        for (const name of childNames) {
-            const stepSettings = this.stateDb.getSettings();
-            if (stepSettings.paused) {
-                return;
-            }
-            const relPath = prefix ? `${prefix}/${name}` : name;
-            if (matchesIgnorePatterns(relPath, stepSettings.ignorePatterns)) {
-                continue;
-            }
-            if (this.policy.hiddenBy(relPath)?.hide === 'hidden') {
-                continue; // Skipped entirely: not downloaded, uploaded or trashed, and its listing is not fetched
-            }
-            if (this.syncingFolders.has(relPath)) {
-                // Being synced on its own right now (just pinned); avoid concurrent duplicate work
-                continue;
-            }
-            if (this.awaitsRemoteOp(relPath, remoteChildByName.get(name)?.uid)) {
-                continue; // Nor what is in it: a rename, move or delete through the drive is on its way to Proton Drive
-            }
-
-            const backingOff = this.failingItems.get(relPath);
-            if (backingOff && Date.now() < backingOff.retryAt) {
-                failed.push({ relPath, message: backingOff.message }); // Still failing, as far as this pass knows
-                continue;
-            }
-
-            this.currentAction = `Syncing ${relPath}`;
-            const remoteChild = remoteChildByName.get(name);
-            const localChild = localChildByName.get(name);
-            const dbRecord = dbChildByName.get(name);
-
-            try {
-                await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
-            } catch (error: unknown) {
-                this.itemFailed(relPath, error, failed);
-                continue; // Nor what is in it, this pass
-            }
-
-            const resolvedFolderNode = remoteMap.get(relPath) ?? remoteChild;
-            const localStillExists = await lstat(this.localPath(relPath))
-                .then((s) => s.isDirectory())
-                .catch(() => false);
-            if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder && localStillExists) {
-                const newlyCreated = !remoteChild;
-                if (newlyCreated) {
-                    // Keep newly created folders marked syncing until their subtree has been scanned and uploaded (#53)
-                    this.markPendingUpload(relPath);
+        try {
+            for (const name of childNames) {
+                const stepSettings = this.stateDb.getSettings();
+                if (stepSettings.paused || temporaryError) {
+                    await newDownloadsDone(); // Those already going finish; a temporary error of one ends the pass
+                    return;
                 }
-                subFoldersToRecurse.push({ node: resolvedFolderNode, relPath, newlyCreated }); // Its failure is forgotten once listed
-                continue;
+                const relPath = prefix ? `${prefix}/${name}` : name;
+                if (matchesIgnorePatterns(relPath, stepSettings.ignorePatterns)) {
+                    continue;
+                }
+                if (this.policy.hiddenBy(relPath)?.hide === 'hidden') {
+                    continue; // Skipped entirely: not downloaded, uploaded or trashed, and its listing is not fetched
+                }
+                if (this.syncingFolders.has(relPath)) {
+                    // Being synced on its own right now (just pinned); avoid concurrent duplicate work
+                    continue;
+                }
+                if (this.awaitsRemoteOp(relPath, remoteChildByName.get(name)?.uid)) {
+                    continue; // Nor what is in it: a rename, move or delete through the drive is on its way to Proton Drive
+                }
+
+                const backingOff = this.failingItems.get(relPath);
+                if (backingOff && Date.now() < backingOff.retryAt) {
+                    failed.push({ relPath, message: backingOff.message }); // Still failing, as far as this pass knows
+                    continue;
+                }
+
+                this.currentAction = `Syncing ${relPath}`;
+                const remoteChild = remoteChildByName.get(name);
+                const localChild = localChildByName.get(name);
+                const dbRecord = dbChildByName.get(name);
+
+                // A new file: in Proton Drive, and nothing of it here, neither a copy nor a record. Its download decides
+                // nothing about anything else (it only ever adds a file where there was none), so several go at once.
+                // Anything else (an edit on either side, a move, a delete, a collision, a folder) waits until everything
+                // before it in this folder is done, new files included: it is reached as it was when all went one by one.
+                // The pass goes on once this one has its turn, not before: only one at a time waits for a slot, so a pause, a
+                // hold for a move or a pin's own downloads wait for those going, not for the whole folder. Paused, held or
+                // ended while it waited, it doesn't start: the next pass downloads it.
+                if (remoteChild && remoteChild.type !== NodeType.Folder && !localChild && !dbRecord) {
+                    let turn!: () => void;
+                    const started = new Promise<void>((resolve) => (turn = resolve));
+                    newDownloads.push(
+                        this.newDownloadSlots.run(async () => {
+                            turn();
+                            try {
+                                if (temporaryError || this.holding() || this.stateDb.getSettings().paused) {
+                                    return;
+                                }
+                                await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
+                                this.forgetFailure(relPath);
+                            } catch (error: unknown) {
+                                try {
+                                    this.itemFailed(relPath, error, failed);
+                                } catch (ending: unknown) {
+                                    temporaryError ??= { error: ending }; // Kept before its slot is handed on: no other starts
+                                }
+                            }
+                        }),
+                    );
+                    await started;
+                    continue;
+                }
+
+                await newDownloadsDone();
+                try {
+                    await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
+                } catch (error: unknown) {
+                    this.itemFailed(relPath, error, failed);
+                    continue; // Nor what is in it, this pass
+                }
+
+                const resolvedFolderNode = remoteMap.get(relPath) ?? remoteChild;
+                const localStillExists = await lstat(this.localPath(relPath))
+                    .then((s) => s.isDirectory())
+                    .catch(() => false);
+                if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder && localStillExists) {
+                    const newlyCreated = !remoteChild;
+                    if (newlyCreated) {
+                        // Keep newly created folders marked syncing until their subtree has been scanned and uploaded (#53)
+                        this.markPendingUpload(relPath);
+                    }
+                    subFoldersToRecurse.push({ node: resolvedFolderNode, relPath, newlyCreated }); // Its failure is forgotten once listed
+                    continue;
+                }
+                this.forgetFailure(relPath);
+                if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder) {
+                    onlineOnly.push({ node: resolvedFolderNode, relPath });
+                }
             }
-            this.forgetFailure(relPath);
-            if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder) {
-                onlineOnly.push({ node: resolvedFolderNode, relPath });
-            }
+        } finally {
+            // Whatever ends the loop, a check that throws included: none is left running after the pass, and none's own
+            // failure takes the place of what ended it
+            await Promise.allSettled(newDownloads.splice(0));
         }
+
+        await newDownloadsDone();
 
         for (const sub of subFoldersToRecurse) {
             const nextSettings = this.stateDb.getSettings();

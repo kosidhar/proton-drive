@@ -21,6 +21,10 @@ pre-release.
 - Activity entries for **Shared with me** items now record the item's name and kind directly so shared folders, Docs, and Sheets show the right icon (#493).
 - Standalone CLI `sync` and `conflicts resolve` commands now log sync engine decisions and activity entries under `[sync]` in `proton-drive.log`, matching the daemon (#188).
 
+### Changed
+
+- A sync pass downloads up to 6 new files of a folder at once instead of one after another: a first sync, a kept folder or a folder of many small files comes down several times faster. Anything else (edits, moves, deletes, conflicts) is still taken one at a time, in its order (#560).
+
 ## [0.1.3] - 2026-11-26
 
 ### Fixed
