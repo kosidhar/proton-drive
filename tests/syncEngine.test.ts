@@ -18273,6 +18273,121 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect({ asked: seen.asked, done: seen.done }).toEqual({ asked: pausedAt, done: pausedAt });
             stateDb.updateSettings({ paused: false, pausedUntil: null });
         });
+
+        // #592: kills removing `settings.paused` from fetchListingAhead — P/x0 stays held so P's loop has NOT cancelled
+        // P/x1 or P/x2 yet when Q and R free their slots while paused
+        test('paused while a queued listing gets its slot before the current folder finishes: never asked for (#592)', async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 2);
+            for (const top of ['P', 'Q', 'R']) for (let i = 0; i < 3; i++) d.add(`${top}/x${i}/f.txt`, `${top}${i}`);
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+
+            const list = (d.sdk as any).iterateFolderChildren.bind(d.sdk);
+            const listed: string[] = [];
+            let releaseQR!: () => void;
+            const qrGate = new Promise<void>((resolve) => (releaseQR = resolve));
+            let releaseX0!: () => void;
+            const x0Gate = new Promise<void>((resolve) => (releaseX0 = resolve));
+            let x0Entered!: () => void;
+            const atX0 = new Promise<void>((resolve) => (x0Entered = resolve));
+            let qrDone = 0;
+            let bothQrDone!: () => void;
+            const qrFinished = new Promise<void>((resolve) => (bothQrDone = resolve));
+
+            (d.sdk as any).iterateFolderChildren = async function* (parent: any) {
+                const uid = typeof parent === 'string' ? parent : parent.uid;
+                listed.push(uid);
+                if (uid === d.uid('Q') || uid === d.uid('R')) {
+                    try {
+                        await qrGate;
+                        yield* list(parent);
+                    } finally {
+                        if (++qrDone === 2) bothQrDone();
+                    }
+                    return;
+                }
+                if (uid === d.uid('P/x0')) {
+                    x0Entered();
+                    await x0Gate;
+                }
+                yield* list(parent);
+            };
+
+            const pass = engine.reconcileNow();
+            try {
+                await atX0;
+                // P/x1 and P/x2 are queued in listingAheadSlots with cancelled === false because P/x0 is still held
+                stateDb.updateSettings({ paused: true, pausedUntil: null });
+                releaseQR();
+                await qrFinished;
+                // Let the queued slot callbacks for P/x1 and P/x2 run while P/x0 is still held (cancelled still false)
+                await Bun.sleep(20);
+                releaseX0();
+                await pass;
+            } finally {
+                releaseQR();
+                releaseX0();
+                await pass.catch(() => {});
+                stateDb.updateSettings({ paused: false, pausedUntil: null });
+            }
+
+            expect(listed).not.toContain(d.uid('P/x1'));
+            expect(listed).not.toContain(d.uid('P/x2'));
+        });
+
+        // #592: kills removing `cloudChangesSeen += 1` from ownChanges.began — the own change begins AFTER Z was
+        // listed ahead and is STILL in flight (ended() has not run yet) when the pass reaches Z
+        test('an own change still running when the pass reaches a folder fetched ahead discards that listing (#592)', async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 4);
+            for (const rel of ['A/a.txt', 'Z/F/f.txt', 'Z/keep.txt']) d.add(rel, path.posix.basename(rel));
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            d.add('A/new.txt', 'new');
+            const seen = countListings(d, 0);
+
+            let releaseChange!: () => void;
+            const changeHeld = new Promise<void>((resolve) => (releaseChange = resolve));
+            let changeStarted!: () => void;
+            const atChange = new Promise<void>((resolve) => (changeStarted = resolve));
+            let inFlight: Promise<void> = Promise.resolve();
+            let listedZBeforeChange = 0;
+
+            const download = (d.sdk as any).getFileRevisionDownloader;
+            (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                if (revision.startsWith(d.uid('A/new.txt'))) {
+                    // Wait until Z's prefetched listing has finished before starting the own change
+                    while (!seen.listed.includes(d.uid('Z')) || seen.inFlight > 0) await Bun.sleep(1);
+                    listedZBeforeChange = seen.listed.filter((u) => u === d.uid('Z')).length;
+                    inFlight = engine.changingProtonDrive(async () => {
+                        for await (const _ of d.sdk.trashNodes([d.uid('Z/F')])) {
+                            // trashed on Proton Drive while the call stays open
+                        }
+                        changeStarted();
+                        await changeHeld;
+                    });
+                    await atChange;
+                }
+                return download(revision, ...rest);
+            };
+
+            try {
+                await engine.reconcileNow();
+            } finally {
+                releaseChange();
+                await inFlight;
+            }
+
+            expect(listedZBeforeChange).toBe(1);
+            // Z must have been listed a second time when the pass reached it while the own change was still in flight,
+            // so Z/F is removed locally and from records rather than kept from the stale listing
+            expect(seen.listed.filter((u) => u === d.uid('Z')).length).toBe(2);
+            expect(await stat(local('Z/F')).catch(() => null)).toBeNull();
+            expect(stateDb.getItemByPath('Z/F')).toBeFalsy();
+            expect(await readFile(local('Z/keep.txt'), 'utf8')).toBe('keep.txt');
+        });
     });
 
     describe('a file deleted while its folder downloads is never downloaded (#179)', () => {
