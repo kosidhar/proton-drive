@@ -527,6 +527,29 @@ class MenuTest(unittest.TestCase):
         h.release()
         self.assertEqual(h.notes, [("Can't hide a.txt", reason)])
 
+    def test_a_refusal_names_the_action_that_was_refused(self):
+        h = self.h
+        cases = [
+            ("pin", "Can't keep a.txt"),
+            ("free", "Can't free up space for a.txt"),
+            ("hide", "Can't hide a.txt"),
+        ]
+        for action, title in cases:
+            h.notes.clear()
+            h.answers["/availability"] = lambda body: {"state": "pinned", "kept": [], "refused": "because"}
+            h.files.act(action, [f"{ROOT}/Docs/a.txt"])
+            h.release()
+            self.assertEqual(h.notes, [(title, "because")], action)
+
+    def test_notify_send_gets_dashdash_before_title_and_body_and_markup_is_escaped(self):
+        with mock.patch.object(ext, "_spawn_detached") as spawn:
+            ext._notify("Can't keep <b>", "-h & --version")
+        argv = spawn.call_args.args[0]
+        self.assertEqual(argv[0], "notify-send")
+        self.assertEqual(argv[-3:], ["--", "Can't keep &lt;b&gt;", "-h &amp; --version"])
+        self.assertEqual(argv.index("--"), len(argv) - 3)
+        self.assertEqual(ext.markup_escape("a<b>&c"), "a&lt;b&gt;&amp;c")
+
     def test_kept_items_are_added_up(self):
         h = self.h
         h.answers["/availability"] = lambda body: {"state": "downloaded", "kept": ["x", "y"] if body["path"].endswith("a.txt") else ["z"], "refused": None}
