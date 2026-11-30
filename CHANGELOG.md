@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- A folder or file synced through a symbolic link before links were skipped (#540) no longer shows as synced, and removing the link or replacing it with a real folder no longer moves its copy in Proton Drive to the trash: the first time the app sees such a link, it forgets what it synced through it, without changing anything on this computer or in Proton Drive (#578).
 - A sync pass no longer reads every record for each folder it goes into: unhiding or syncing a folder with thousands of folders in it no longer slows down as it goes, nor makes the daemon too busy to answer the app (#568).
 - Cinnamon's Nemo extension now asks the daemon for each file's real sync state and configured sync folder (and follows live updates) instead of marking every file under `~/ProtonDrive` as synchronized (#530).
 - Releases now attach the matching Arch `PKGBUILD` alongside the tarball, and the `PKGBUILD` lists only `x86_64` (#535).
