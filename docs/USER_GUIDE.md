@@ -17,10 +17,11 @@ Proton Drive shows up in your file manager's sidebar as **Proton Drive**, at `~/
 lists everything in your Proton Drive's My files, including files that aren't on this computer, and a file downloads
 the moment an app opens it.
 
-**Nothing downloads in the background on GNOME.** GNOME's thumbnailers and desktop search never trigger a download, so
-browsing a folder of online-only photos shows generic icons and costs no bandwidth. Other desktops' thumbnailers and
-indexers, such as KDE's or Xfce's, aren't recognised yet ([#534](https://github.com/kosidhar/proton-drive/issues/534)): they count as ordinary apps, so they can download
-files. If one does, block it (see [Apps that download many files](#apps-that-download-many-files)).
+**Nothing downloads in the background on GNOME, KDE Plasma or Xfce.** Thumbnailers and desktop search indexers on GNOME
+(glycin, gdk-pixbuf, tracker/localsearch), KDE Plasma (Baloo and the KIO thumbnailer) and Xfce (Tumbler) never trigger a
+download, so browsing a folder of online-only photos shows generic icons and costs no bandwidth. If another desktop's
+indexer or another app downloads files on its own, block it (see
+[Apps that download many files](#apps-that-download-many-files)).
 
 **Files you change sync both ways,** usually within seconds. When the same file changed on both sides, both versions
 are kept, so nothing is overwritten.
