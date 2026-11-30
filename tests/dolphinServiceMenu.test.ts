@@ -1,0 +1,101 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+// The Dolphin service menu (#553): a KDE .desktop file, parsed here the way KDE reads it (groups of Key=Value lines)
+const FILE = path.join(import.meta.dir, '..', 'linux', 'dolphin', 'protondrive.desktop');
+
+type Groups = Record<string, Record<string, string>>;
+
+function parse(text: string): { groups: Groups; order: string[] } {
+    const groups: Groups = {};
+    const order: string[] = [];
+    let current: Record<string, string> | null = null;
+    for (const raw of text.split('\n')) {
+        const line = raw.trim();
+        if (line === '' || line.startsWith('#')) continue;
+        const header = /^\[(.+)\]$/.exec(line);
+        if (header) {
+            expect(groups[header[1]]).toBeUndefined(); // no group twice
+            current = groups[header[1]] = {};
+            order.push(header[1]);
+            continue;
+        }
+        const pair = /^([A-Za-z0-9-]+(?:\[[^\]]+\])?)=(.*)$/.exec(line);
+        expect(pair).not.toBeNull(); // every other line is Key=Value
+        expect(current).not.toBeNull(); // and sits in a group
+        expect(current![pair![1]]).toBeUndefined(); // no key twice
+        current![pair![1]] = pair![2];
+    }
+    return { groups, order };
+}
+
+const { groups, order } = parse(readFileSync(FILE, 'utf8'));
+const entry = groups['Desktop Entry'];
+const actionIds = (entry.Actions ?? '').split(';').filter(Boolean);
+
+function action(name: string): Record<string, string> {
+    const found = actionIds.map((id) => groups[`Desktop Action ${id}`]).find((a) => a?.Name === name);
+    expect(found).toBeDefined();
+    return found!;
+}
+
+describe('the Dolphin service menu', () => {
+    test('is a service menu for files and folders, in one Proton Drive submenu, valid for KDE 5 and 6', () => {
+        expect(order[0]).toBe('Desktop Entry');
+        expect(entry.Type).toBe('Service');
+        expect(entry['X-KDE-ServiceTypes']).toBe('KonqPopupMenu/Plugin'); // KDE 5 wants it, KDE 6 ignores it
+        expect(entry.MimeType).toBe('inode/directory;all/allfiles;');
+        expect(entry['X-KDE-Submenu']).toBe('Proton Drive');
+        expect(entry['X-KDE-Priority']).toBe('TopLevel');
+        expect(entry.Actions?.endsWith(';')).toBe(true);
+    });
+
+    test('lists every action once, each has its own group, and every group is listed', () => {
+        expect(new Set(actionIds).size).toBe(actionIds.length);
+        expect(order.slice(1).sort()).toEqual(actionIds.map((id) => `Desktop Action ${id}`).sort());
+        for (const id of actionIds) {
+            const group = groups[`Desktop Action ${id}`];
+            expect(group.Name).toBeTruthy();
+            expect(group.Exec).toBeTruthy();
+            expect(group.Icon).toBe('io.github.kosidhar.ProtonDrive');
+        }
+    });
+
+    test('offers the per-item actions and the old two, in the words of the GNOME Files menu', () => {
+        const names = actionIds.map((id) => groups[`Desktop Action ${id}`].Name);
+        expect(names).toEqual([
+            'Always keep on this device',
+            'Free up space',
+            'Hide from this computer',
+            'Share…',
+            'Sync Now',
+            'Status & Settings…',
+        ]);
+    });
+
+    test('keep, free and hide run the CLI with --notify on every selected path (%F)', () => {
+        expect(action('Always keep on this device').Exec).toBe('protondrive pin --notify %F');
+        expect(action('Free up space').Exec).toBe('protondrive free --notify %F');
+        expect(action('Hide from this computer').Exec).toBe('protondrive hide --notify %F');
+    });
+
+    test('Share opens the app on the one item (%f)', () => {
+        expect(action('Share…').Exec).toBe('protondrive-gui --share %f');
+    });
+
+    test('Sync Now and Status & Settings are as they were', () => {
+        expect(action('Sync Now').Exec).toBe('protondrive sync');
+        expect(action('Status & Settings…').Exec).toBe('protondrive-gui --tab home');
+    });
+
+    test('each Exec uses at most one field code, %F or %f, and no quotes', () => {
+        for (const id of actionIds) {
+            const exec = groups[`Desktop Action ${id}`].Exec;
+            const codes = exec.match(/%./g) ?? [];
+            expect(codes.length).toBeLessThanOrEqual(1);
+            for (const code of codes) expect(['%F', '%f']).toContain(code);
+            expect(exec).not.toMatch(/["']/);
+        }
+    });
+});
