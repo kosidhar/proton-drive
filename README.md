@@ -78,7 +78,8 @@ The install guide also covers each package in detail, and how to uninstall safel
 | Desktop | What you get |
 | :--- | :--- |
 | GNOME (Files) | Everything: the drive, the status icons and the right-click menu |
-| Cinnamon (Nemo), KDE Plasma (Dolphin) | The drive and the app, with a smaller right-click menu (Sync Now, Status & Settings). Nemo's check marks don't show the real status yet ([#530](https://github.com/kosidhar/proton-drive/issues/530)) |
+| Cinnamon (Nemo) | The drive, the app, the status icons and the right-click menu (needs `nemo-python`) |
+| KDE Plasma (Dolphin) | The drive, the app and the right-click menu, in a **Proton Drive** submenu. Dolphin has no status icons yet: they need a compiled KDE plugin, so the icons are for GNOME and Nemo only |
 | Anything else | The drive as a folder, the app, and the tray icon where the desktop supports one |
 
 It's used every day on GNOME. Other desktops are less tested, so reports are very welcome.

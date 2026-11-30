@@ -4,7 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startControlServer } from '../src/daemon/controlServer';
-import { runAvailabilityCommand, toMyFilesRelPath } from '../src/cli/availabilityCommands';
+import {
+    desktopNotifier,
+    parseAvailabilityArgs,
+    runAvailabilityCli,
+    runAvailabilityCommand,
+    runAvailabilityNotify,
+    toMyFilesRelPath,
+} from '../src/cli/availabilityCommands';
+import { escapeMarkup, notifySendArgs } from '../src/linux/notifications';
 import type { AvailabilityAction, AvailabilityResult } from '../src/sync/syncEngine';
 
 const SYNC = '/home/u/ProtonDrive';
@@ -67,13 +75,14 @@ describe('toMyFilesRelPath', () => {
     });
 });
 
-async function fakeDaemon(result: AvailabilityResult) {
+async function fakeDaemon(result: AvailabilityResult | Error) {
     const root = mkdtempSync(path.join(os.tmpdir(), 'pd-cli-'));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const calls: Array<[string, AvailabilityAction]> = [];
     const engine = {
         async setAvailability(relPath: string, action: AvailabilityAction) {
             calls.push([relPath, action]);
+            if (result instanceof Error) throw result;
             return result;
         },
         async availabilityOf(relPath: string) {
@@ -149,5 +158,186 @@ describe('runAvailabilityCommand', () => {
         const code = await runAvailabilityCommand('pin', '/etc/passwd', SYNC, '/nonexistent.sock');
         expect(code).toBe(1);
         expect(err.join('\n')).toContain('outside');
+    });
+});
+
+describe('runAvailabilityNotify (--notify, for the file managers with no terminal, #553)', () => {
+    function notes() {
+        const list: Array<[string, string]> = [];
+        return { list, notify: (title: string, body: string) => void list.push([title, body]) };
+    }
+
+    test('success says what was done to which items, one request per item, in order', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('pin', [`${SYNC}/Docs/a.txt`, `${SYNC}/Docs/b.txt`], SYNC, notify, socketPath);
+        expect(code).toBe(0);
+        expect(calls).toEqual([['Docs/a.txt', 'pin'], ['Docs/b.txt', 'pin']]);
+        expect(list).toEqual([['Always kept on this device', 'a.txt, b.txt']]);
+    });
+
+    test('free and hide have their own success words', async () => {
+        for (const [action, title] of [['free', 'Now online only'], ['hide', 'Hidden from this computer']] as const) {
+            const { socketPath } = await fakeDaemon({ state: 'online-only', kept: [], refused: null });
+            const { list, notify } = notes();
+            expect(await runAvailabilityNotify(action, [`${SYNC}/x`], SYNC, notify, socketPath)).toBe(0);
+            expect(list).toEqual([[title, 'x']]);
+        }
+    });
+
+    test('a refused hide says why, as GNOME Files does, and is not reported as done', async () => {
+        const reason = "Can't hide Docs: Docs/x.tmp exists only on this computer";
+        const { socketPath } = await fakeDaemon({ state: 'downloaded', kept: [], refused: reason });
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('hide', [`${SYNC}/Docs`], SYNC, notify, socketPath)).toBe(1);
+        expect(list).toEqual([["Can't hide Docs", reason]]);
+    });
+
+    test('kept items are added up', async () => {
+        const { socketPath } = await fakeDaemon({ state: 'downloaded', kept: ['x', 'y'], refused: null });
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('free', [`${SYNC}/a`, `${SYNC}/b`], SYNC, notify, socketPath)).toBe(0);
+        expect(list[0]).toEqual(['Kept 4 item(s) on this computer', "They aren't in Proton Drive yet."]);
+    });
+
+    test('a path outside the drive says Not in Proton Drive and never reaches the daemon', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('pin', ['/home/u/Documents/a.txt'], SYNC, notify, socketPath)).toBe(1);
+        expect(calls).toEqual([]);
+        expect(list).toEqual([['Not in Proton Drive', "a.txt isn't in your Proton Drive folder"]]);
+    });
+
+    test('the drive folder itself and what the drive keeps for itself are never acted on', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('hide', [SYNC, `${SYNC}/.Trash-1000`, `${SYNC}/ok.txt`], SYNC, notify, socketPath);
+        expect(code).toBe(1);
+        expect(calls).toEqual([['ok.txt', 'hide']]);
+        expect(list).toEqual([
+            ["Can't change the drive itself", 'Choose files or folders inside Proton Drive, not the drive itself'],
+            ["Can't change Proton Drive's own files", '.Trash-1000 is kept by Proton Drive itself'],
+            ['Hidden from this computer', 'ok.txt'],
+        ]);
+    });
+
+    test('a failure names the item and gives the daemon message', async () => {
+        const { socketPath } = await fakeDaemon(new Error('Not in Proton Drive: Docs/a.txt'));
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('pin', [`${SYNC}/Docs/a.txt`], SYNC, notify, socketPath);
+        expect(code).toBe(1);
+        expect(list).toEqual([["Proton Drive couldn't change a.txt", 'Not in Proton Drive: Docs/a.txt']]);
+    });
+
+    test('with the daemon not running (no sync folder known) it says so once', async () => {
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('pin', [`${SYNC}/a`, `${SYNC}/b`], null, notify)).toBe(2);
+        expect(list).toEqual([["Proton Drive isn't running", 'Start Proton Drive, then try again.']]);
+    });
+
+    test('with no control socket it says the daemon is not running once, and tries no more items', async () => {
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('pin', [`${SYNC}/a`, `${SYNC}/b`], SYNC, notify, path.join(os.tmpdir(), 'pd-nonexistent', 'c.sock'));
+        expect(code).toBe(2);
+        expect(list).toEqual([["Proton Drive isn't running", 'Start Proton Drive, then try again.']]);
+    });
+});
+
+describe('notifications from the menus (#553 review)', () => {
+    test('notify-send gets -- before the title and body, so a file named -h or --version is text', () => {
+        const args = notifySendArgs({ title: 'Hidden from this computer', body: '-h' });
+        expect(args.slice(-3)).toEqual(['--', 'Hidden from this computer', '-h']);
+        expect(args.indexOf('--')).toBe(args.length - 3);
+    });
+
+    test('markup in names is escaped: & < >', () => {
+        expect(escapeMarkup('a<b>&c')).toBe('a&lt;b&gt;&amp;c');
+        const sent: Array<{ title: string; body: string }> = [];
+        const log = spyOn(console, 'log').mockImplementation(() => {});
+        cleanups.push(() => log.mockRestore());
+        desktopNotifier((n) => void sent.push({ title: n.title, body: n.body }))("Can't hide <&>", 'a<b>&c');
+        expect(sent).toEqual([{ title: "Can't hide &lt;&amp;&gt;", body: 'a&lt;b&gt;&amp;c' }]);
+    });
+
+    test('a refusal names the action asked for', async () => {
+        for (const action of ['pin', 'free', 'hide'] as const) {
+            const { socketPath } = await fakeDaemon({ state: 'pinned', kept: [], refused: 'because' });
+            const list: Array<[string, string]> = [];
+            await runAvailabilityNotify(action, [`${SYNC}/x`], SYNC, (t, b) => void list.push([t, b]), socketPath);
+            expect(list).toEqual([[`Can't ${action} x`, 'because']]);
+        }
+    });
+
+    test('an item named -h is reported with its name, intact', async () => {
+        const { socketPath } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const list: Array<[string, string]> = [];
+        await runAvailabilityNotify('pin', [`${SYNC}/-h`, `${SYNC}/a<&>`], SYNC, (t, b) => void list.push([t, b]), socketPath);
+        expect(list).toEqual([['Always kept on this device', '-h, a<&>']]);
+    });
+});
+
+describe('the CLI arguments of pin, free and hide (#553 review)', () => {
+    test('--notify is a flag before --, and everything else is a path', () => {
+        expect(parseAvailabilityArgs(['--notify', '/a', '/b'])).toEqual({ notify: true, targets: ['/a', '/b'] });
+        expect(parseAvailabilityArgs(['/a', '--notify'])).toEqual({ notify: true, targets: ['/a'] });
+        expect(parseAvailabilityArgs(['/a'])).toEqual({ notify: false, targets: ['/a'] });
+        expect(parseAvailabilityArgs(['-x', '/a'])).toEqual({ notify: false, targets: ['-x', '/a'] });
+        expect(parseAvailabilityArgs([])).toEqual({ notify: false, targets: [] });
+    });
+
+    test('after -- a path named --notify or -x is a path', () => {
+        expect(parseAvailabilityArgs(['--notify', '--', '--notify', '-x'])).toEqual({ notify: true, targets: ['--notify', '-x'] });
+        expect(parseAvailabilityArgs(['--', '--notify'])).toEqual({ notify: false, targets: ['--notify'] });
+    });
+
+    function cli(syncDir: string | null, socketPath?: string) {
+        const list: Array<[string, string]> = [];
+        return { list, deps: { syncDir: async () => syncDir, notify: (t: string, b: string) => void list.push([t, b]), socketPath } };
+    }
+
+    test('--notify with no path says so and exits 1', async () => {
+        const { list, deps } = cli(SYNC);
+        expect(await runAvailabilityCli('pin', ['--notify'], deps)).toBe(1);
+        expect(list).toEqual([['Nothing chosen', 'Choose a file or folder to pin.']]);
+    });
+
+    test('--notify with the daemon not running exits 2 and notifies once', async () => {
+        const { list, deps } = cli(null);
+        expect(await runAvailabilityCli('free', ['--notify', `${SYNC}/a`, `${SYNC}/b`], deps)).toBe(2);
+        expect(list).toEqual([["Proton Drive isn't running", 'Start Proton Drive, then try again.']]);
+    });
+
+    test('--notify filters the flag out and passes every path, a path named --notify after -- included', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, deps } = cli(SYNC, socketPath);
+        expect(await runAvailabilityCli('pin', ['--notify', '--', `${SYNC}/--notify`, `${SYNC}/-x`], deps)).toBe(0);
+        expect(calls).toEqual([['--notify', 'pin'], ['-x', 'pin']]);
+        expect(list).toEqual([['Always kept on this device', '--notify, -x']]);
+    });
+
+    test('without --notify it takes exactly one path, as before', async () => {
+        const { deps } = cli(SYNC);
+        const err: string[] = [];
+        const error = spyOn(console, 'error').mockImplementation((...a) => void err.push(a.join(' ')));
+        cleanups.push(() => error.mockRestore());
+        expect(await runAvailabilityCli('pin', [], deps)).toBe(1);
+        expect(await runAvailabilityCli('pin', ['/a', '/b'], deps)).toBe(1);
+        expect(err).toEqual(['Usage: protondrive pin <path>', 'Usage: protondrive pin <path>']);
+    });
+
+    test('without --notify and no daemon it exits 2 with the terminal message', async () => {
+        const { deps } = cli(null);
+        const err: string[] = [];
+        const error = spyOn(console, 'error').mockImplementation((...a) => void err.push(a.join(' ')));
+        cleanups.push(() => error.mockRestore());
+        expect(await runAvailabilityCli('hide', [`${SYNC}/a`], deps)).toBe(2);
+        expect(err.join('\n')).toContain("isn't running");
+    });
+
+    test('a refused hide exits 1, a done one 0', async () => {
+        const refused = await fakeDaemon({ state: 'pinned', kept: [], refused: 'no' });
+        expect(await runAvailabilityCli('hide', ['--notify', `${SYNC}/a`], cli(SYNC, refused.socketPath).deps)).toBe(1);
+        const ok = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        expect(await runAvailabilityCli('hide', ['--notify', `${SYNC}/a`], cli(SYNC, ok.socketPath).deps)).toBe(0);
     });
 });

@@ -1,9 +1,34 @@
 [Desktop Entry]
 Type=Service
+# KDE 5 needs the service type; KDE 6 ignores it and goes by MimeType and Actions
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 MimeType=inode/directory;all/allfiles;
-Actions=ProtonDriveSyncNow;ProtonDriveOpenGui;
+Actions=ProtonDriveKeep;ProtonDriveFree;ProtonDriveHide;ProtonDriveShare;ProtonDriveSyncNow;ProtonDriveOpenGui;
 X-KDE-Priority=TopLevel
 X-KDE-Submenu=Proton Drive
+
+# Dolphin can't limit a menu to a folder, so these show everywhere; outside the drive they answer "Not in Proton Drive".
+# There is no terminal here, so --notify reports each result as a desktop notification. %F is every selected path.
+
+[Desktop Action ProtonDriveKeep]
+Name=Always keep on this device
+Icon=io.github.kosidhar.ProtonDrive
+Exec=protondrive pin --notify %F
+
+[Desktop Action ProtonDriveFree]
+Name=Free up space
+Icon=io.github.kosidhar.ProtonDrive
+Exec=protondrive free --notify %F
+
+[Desktop Action ProtonDriveHide]
+Name=Hide from this computer
+Icon=io.github.kosidhar.ProtonDrive
+Exec=protondrive hide --notify %F
+
+[Desktop Action ProtonDriveShare]
+Name=Share…
+Icon=io.github.kosidhar.ProtonDrive
+Exec=protondrive-gui --share %f
 
 [Desktop Action ProtonDriveSyncNow]
 Name=Sync Now

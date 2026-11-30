@@ -87,14 +87,18 @@ class Harness:
         self.answers = answers or {}
         self.requests = []
         self.runs = []
+        self.notes = []
+        self.copied = []
         self.now = 1000.0
         self.threads = []
         self.scheduled = []
         self.files = ext.ProtonDriveNemoFiles(
             request=self.request,
             run=lambda work, done: self.runs.append((work, done)),
+            notify=lambda title, body: self.notes.append((title, body)),
             clock=lambda: self.now,
             later=lambda fn, seconds: self.scheduled.append((fn, seconds)),
+            copy=lambda text: self.copied.append(text),
             lookup=HELD.get,
         )
         if root is not None:
@@ -260,18 +264,283 @@ class NemoEmblemTest(unittest.TestCase):
         outside = FakeFile(os.path.expanduser("~/ProtonDrive/leftover.txt"))
         self.assertEqual(provider.get_file_items(None, [outside]), [])
 
-        # Inside configured sync dir -> Sync Now + Status & Settings…
+        # Inside configured sync dir -> the item actions (#553), then Sync Now + Status & Settings…
         inside = FakeFile(f"{ROOT}/Docs/local.txt")
         items = provider.get_file_items(None, [inside])
-        self.assertEqual([i.label for i in items], ["Proton Drive: Sync Now", "Proton Drive: Status & Settings…"])
+        self.assertEqual(
+            [i.label for i in items],
+            [
+                "Always keep on this device",
+                "Free up space",
+                "Hide from this computer",
+                "Share…",
+                "Copy Link",
+                "Proton Drive: Sync Now",
+                "Proton Drive: Status & Settings…",
+            ],
+        )
 
         # Also works when Nemo calls get_file_items(files) without window
-        self.assertEqual(len(provider.get_file_items([inside])), 2)
+        self.assertEqual(len(provider.get_file_items([inside])), 7)
 
         # Clicking Status & Settings… launches protondrive-gui --tab home
         with mock.patch.object(ext, "_spawn_detached") as spawn:
-            items[1].handlers["activate"](items[1])
+            items[-1].handlers["activate"](items[-1])
             spawn.assert_called_once_with(["protondrive-gui", "--tab", "home"])
+
+
+class MenuTest(unittest.TestCase):
+    """#553: Always keep, Free up space and Hide, as GNOME Files has them."""
+
+    def setUp(self):
+        self.h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+        for name in DOCS_STATES["children"]:
+            self.h.files.file_info(FakeFile(f"{ROOT}/Docs/{name}"))
+        self.h.release()
+
+    def actions(self, *names):
+        return self.h.files.actions_for([f"{ROOT}/Docs/{n}" for n in names])
+
+    def test_which_actions_a_selection_gets(self):
+        self.assertEqual(self.actions("pinned.txt"), ["free", "hide"])
+        self.assertEqual(self.actions("pinned.txt", "cloud.txt"), ["pin", "free", "hide"])
+        self.assertEqual(self.actions("cloud.txt"), ["pin", "hide"])
+        self.assertEqual(self.actions("local.txt"), ["pin", "free", "hide"])
+        self.assertEqual(self.actions("Partial"), ["pin", "free", "hide"])
+        self.assertEqual(self.actions("unseen.txt"), ["pin", "free", "hide"])
+        self.assertEqual(self.actions(".git"), [])  # local only: no actions
+        self.assertEqual(self.h.files.share_items_for([f"{ROOT}/Docs/.git"]), [])
+
+    def test_what_kind_of_selection(self):
+        self.assertEqual(self.h.files.selection([f"{ROOT}/Docs/pinned.txt"]), "items")
+        self.assertEqual(self.h.files.selection([ROOT]), "drive")
+        self.assertEqual(self.h.files.selection([f"{ROOT}/Docs/pinned.txt", f"{ROOT}/.Trash-1000"]), "drive")
+        self.assertEqual(self.h.files.selection([f"{ROOT}/Docs/pinned.txt", "/home/u/x"]), "outside")
+        self.assertEqual(self.h.files.selection([None]), "outside")
+
+    def test_an_action_posts_each_item_in_order_off_the_main_thread_and_shows_them_syncing_meanwhile(self):
+        h = self.h
+        h.answers["/availability"] = lambda body: {"state": "online-only", "kept": [], "refused": None}
+        a, b = FakeFile(f"{ROOT}/Docs/pinned.txt"), FakeFile(f"{ROOT}/Docs/local.txt")
+        for f in (a, b):
+            h.files.file_info(f)
+        h.requests.clear()
+        h.threads.clear()
+        h.files.act("free", [f"{ROOT}/Docs/pinned.txt", f"{ROOT}/Docs/local.txt", f"{ROOT}/Docs/.git"])
+        self.assertEqual(a.invalidated, 1)
+        h.files.file_info(a)
+        self.assertEqual(a.emblems, ["emblem-synchronizing"])
+        h.release()
+        self.assertEqual(
+            h.requests,
+            [
+                ("POST", "/availability", {"path": "Docs/pinned.txt", "action": "free"}),
+                ("POST", "/availability", {"path": "Docs/local.txt", "action": "free"}),
+            ],
+        )
+        self.assertTrue(all(t is not threading.main_thread() for t in h.threads))
+        self.assertNotIn(f"{ROOT}/Docs/pinned.txt", h.files.busy)
+        self.assertEqual(h.notes, [])
+
+    def test_a_refused_hide_says_why(self):
+        h = self.h
+        reason = "Can't hide Docs: Docs/app/.git exists only on this computer"
+        h.answers["/availability"] = lambda body: {"state": "pinned", "kept": [], "refused": reason}
+        h.files.act("hide", [f"{ROOT}/Docs/pinned.txt"])
+        h.release()
+        self.assertEqual(h.notes, [("Can't hide pinned.txt", reason)])
+
+    def test_a_refusal_names_the_action_asked_for(self):
+        for action in ("pin", "free", "hide"):
+            self.h.notes.clear()
+            self.h.answers["/availability"] = lambda body: {"state": "pinned", "kept": [], "refused": "because"}
+            self.h.files.act(action, [f"{ROOT}/Docs/pinned.txt"])
+            self.h.release()
+            self.assertEqual(self.h.notes, [(f"Can't {action} pinned.txt", "because")], action)
+
+    def test_kept_items_are_added_up(self):
+        h = self.h
+        h.answers["/availability"] = lambda body: {"state": "downloaded", "kept": ["x", "y"] if body["path"].endswith("pinned.txt") else ["z"], "refused": None}
+        h.files.act("free", [f"{ROOT}/Docs/pinned.txt", f"{ROOT}/Docs/local.txt"])
+        h.release()
+        self.assertEqual(h.notes, [("Kept 3 item(s) on this computer", "They aren't in Proton Drive yet.")])
+
+    def test_a_daemon_not_running_is_said_once(self):
+        h = self.h
+        h.answers["/availability"] = ext.ControlError("Can't reach the Proton Drive background service ([Errno 2])")
+        h.files.act("pin", [f"{ROOT}/Docs/pinned.txt", f"{ROOT}/Docs/local.txt", f"{ROOT}/Docs/cloud.txt"])
+        h.release()
+        self.assertEqual(len([r for r in h.requests if r[0] == "POST"]), 1)
+        self.assertEqual(h.notes, [(ext.NOT_RUNNING, "Start Proton Drive, then try again.")])
+
+    def test_failures_name_the_items(self):
+        h = self.h
+        h.answers["/availability"] = ext.ControlError("Not in Proton Drive: x")
+        h.files.act("pin", [f"{ROOT}/Docs/{n}" for n in ("a.txt", "b.txt", "c.txt", "d.txt", "e.txt")])
+        h.release()
+        self.assertEqual(h.notes, [("Proton Drive couldn't change a.txt, b.txt, c.txt and 2 more", "Not in Proton Drive: x")])
+
+    def test_non_utf8_paths_are_refused_for_pin_free_and_hide(self):
+        bad = f"{ROOT}/Docs/caf\udce9.txt"
+        why = "Proton Drive can't change an item whose path isn't valid UTF-8"
+        for action in ("pin", "free", "hide"):
+            self.h.requests.clear()
+            self.h.notes.clear()
+            self.h.files.act(action, [bad])
+            self.h.release()
+            self.assertEqual(self.h.requests, [], action)
+            self.assertNotIn(bad, self.h.files.busy, action)
+            self.assertEqual(self.h.notes, [("Proton Drive couldn't change caf\ufffd.txt", why)], action)
+
+    def test_a_file_in_a_non_utf8_folder_does_not_crash_file_info(self):
+        self.h.requests.clear()
+        self.h.files.file_info(FakeFile(f"{ROOT}/caf\udce9/a.txt"))
+        self.h.release()
+        self.assertEqual(self.h.requests, [])
+
+
+class FileMenuTest(unittest.TestCase):
+    """The right-click menu: Nautilus's items with its labels, only for what is in the drive, then Sync Now and Status."""
+
+    def setUp(self):
+        self.h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+        for name in DOCS_STATES["children"]:
+            self.h.files.file_info(FakeFile(f"{ROOT}/Docs/{name}"))
+        self.h.release()
+        with mock.patch.object(ext, "threading"), mock.patch.object(ext, "GilPump"):
+            self.provider = ext.ProtonDriveNemoExtension()
+        self.provider.files = self.h.files
+
+    def items(self, *names):
+        return self.provider.get_file_items(None, [FakeFile(n) for n in names])
+
+    def labels(self, *names):
+        return [i.label for i in self.items(*names)]
+
+    def test_items_in_the_drive_get_the_actions_with_nautilus_labels(self):
+        self.assertEqual(
+            self.labels(f"{ROOT}/Docs/local.txt"),
+            [
+                "Always keep on this device",
+                "Free up space",
+                "Hide from this computer",
+                "Share…",
+                "Copy Link",
+                "Proton Drive: Sync Now",
+                "Proton Drive: Status & Settings…",
+            ],
+        )
+
+    def test_items_outside_the_drive_get_nothing(self):
+        self.assertEqual(self.items("/home/u/Documents/a.txt"), [])
+        self.assertEqual(self.items(f"{ROOT}/Docs/local.txt", "/home/u/Documents/a.txt"), [])
+        self.assertEqual(self.provider.get_file_items(None, [FakeFile(f"{ROOT}/Docs/local.txt", scheme="smb")]), [])
+
+    def test_already_pinned_items_are_not_offered_keep_and_online_only_ones_not_free(self):
+        self.assertEqual(self.labels(f"{ROOT}/Docs/pinned.txt")[:2], ["Free up space", "Hide from this computer"])
+        self.assertEqual(self.labels(f"{ROOT}/Docs/cloud.txt")[:2], ["Always keep on this device", "Hide from this computer"])
+
+    def test_several_items_get_no_share_or_copy_link(self):
+        labels = self.labels(f"{ROOT}/Docs/local.txt", f"{ROOT}/Docs/cloud.txt")
+        self.assertNotIn("Share…", labels)
+        self.assertNotIn("Copy Link", labels)
+        self.assertIn("Always keep on this device", labels)
+
+    def test_the_drive_folder_and_what_it_keeps_for_itself_get_only_sync_now_and_status(self):
+        only = ["Proton Drive: Sync Now", "Proton Drive: Status & Settings…"]
+        self.assertEqual(self.labels(ROOT), only)
+        self.assertEqual(self.labels(f"{ROOT}/.Trash-1000"), only)
+        self.assertEqual(self.labels(f"{ROOT}/Docs/.git"), only)  # local only: nothing to keep, free or hide
+
+    def test_clicking_an_action_calls_the_control_socket_with_every_selected_path(self):
+        self.h.answers["/availability"] = {"state": "pinned", "kept": [], "refused": None}
+        items = self.items(f"{ROOT}/Docs/local.txt", f"{ROOT}/Docs/cloud.txt")
+        keep = next(i for i in items if i.label == "Always keep on this device")
+        self.h.requests.clear()
+        keep.handlers["activate"](keep)
+        self.h.release()
+        self.assertEqual(
+            self.h.requests,
+            [
+                ("POST", "/availability", {"path": "Docs/local.txt", "action": "pin"}),
+                ("POST", "/availability", {"path": "Docs/cloud.txt", "action": "pin"}),
+            ],
+        )
+        self.assertEqual(self.h.notes, [])
+
+    def test_a_refused_hide_from_the_menu_notifies(self):
+        reason = "Can't hide Docs: Docs/x.tmp exists only on this computer"
+        self.h.answers["/availability"] = {"state": "pinned", "kept": [], "refused": reason}
+        hide = next(i for i in self.items(f"{ROOT}/Docs/local.txt") if i.label == "Hide from this computer")
+        hide.handlers["activate"](hide)
+        self.h.release()
+        self.assertEqual(self.h.notes, [("Can't hide local.txt", reason)])
+
+    def test_share_opens_the_app_on_the_item(self):
+        path = f"{ROOT}/Docs/local.txt"
+        share = next(i for i in self.items(path) if i.label == "Share…")
+        with mock.patch.object(ext, "_spawn_detached") as spawn:
+            share.handlers["activate"](share)
+        argv = spawn.call_args.args[0]
+        self.assertTrue(argv[0].endswith("protondrive-gui"), argv)
+        self.assertEqual(argv[1:], ["--share", path])
+
+    def test_share_tries_the_next_place_and_says_when_the_app_is_missing(self):
+        tried = []
+
+        def spawn(argv):
+            tried.append(argv[0])
+            raise FileNotFoundError(2, "No such file")
+
+        with mock.patch.object(ext, "_spawn_detached", spawn):
+            self.h.files.share(f"{ROOT}/Docs/local.txt")
+        self.assertEqual(len(tried), 3)
+        self.assertEqual(self.h.notes, [("Couldn't open Share", "The Proton Drive app isn't installed.")])
+
+    def test_share_refuses_a_path_the_app_cant_be_given(self):
+        with mock.patch.object(ext, "_spawn_detached") as spawn:
+            self.h.files.share(f"{ROOT}/Docs/two\nlines.txt")
+        spawn.assert_not_called()
+        self.assertEqual(self.h.notes, [("Couldn't open Share", "Proton Drive can't share an item whose path has a line break in it")])
+
+    def test_copy_link_asks_the_daemon_and_copies_the_url(self):
+        url = "https://drive.proton.me/urls/X"
+        self.h.answers[("POST", "/share/link")] = {"url": url, "created": True}
+        link = next(i for i in self.items(f"{ROOT}/Docs/local.txt") if i.label == "Copy Link")
+        self.h.requests.clear()
+        link.handlers["activate"](link)
+        self.h.release()
+        self.assertEqual(self.h.requests, [("POST", "/share/link", {"path": "Docs/local.txt"})])
+        self.assertEqual(self.h.copied, [url])
+        self.assertEqual(self.h.notes, [("Link copied", "Anyone with the link can view local.txt")])
+
+    def test_copy_link_failures_are_notified(self):
+        self.h.answers[("POST", "/share/link")] = ext.ControlError("Not uploaded yet: local.txt")
+        self.h.files.copy_link(f"{ROOT}/Docs/local.txt")
+        self.h.release()
+        self.assertEqual(self.h.copied, [])
+        self.assertEqual(self.h.notes, [("Couldn't copy the link", "Not uploaded yet: local.txt")])
+
+        def broken(text):
+            raise RuntimeError("no display")
+
+        self.h.notes.clear()
+        self.h.answers[("POST", "/share/link")] = {"url": "https://x", "created": False}
+        self.h.files.copy = broken
+        self.h.files.copy_link(f"{ROOT}/Docs/local.txt")
+        self.h.release()
+        self.assertEqual(self.h.notes, [("Couldn't copy the link", "No clipboard is available")])
+
+
+class NotifyTest(unittest.TestCase):
+    def test_notify_send_gets_dashdash_before_title_and_body_and_markup_is_escaped(self):
+        with mock.patch.object(ext, "_spawn_detached") as spawn:
+            ext._notify("Can't hide <b>", "-h & --version")
+        argv = spawn.call_args.args[0]
+        self.assertEqual(argv[0], "notify-send")
+        self.assertEqual(argv[-3:], ["--", "Can't hide &lt;b&gt;", "-h &amp; --version"])
+        self.assertEqual(argv.index("--"), len(argv) - 3)
+        self.assertEqual(ext.markup_escape("a<b>&c"), "a&lt;b&gt;&amp;c")
 
 
 if __name__ == "__main__":

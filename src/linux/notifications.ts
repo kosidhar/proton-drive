@@ -34,6 +34,23 @@ export function ensureSystemTrayIndicator(): void {
     }
 }
 
+/** notify-send reads Pango markup in a title and body: `&`, `<` and `>` in a file name would be taken as tags. */
+export function escapeMarkup(text: string): string {
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/** notify-send's arguments; `--` ends its options, so a title or body that starts with `-` (a file named `-h`) is text. */
+export function notifySendArgs(options: { title: string; body: string; urgency?: NotificationUrgency; icon?: string }): string[] {
+    return [
+        '--app-name=Proton Drive',
+        `--urgency=${options.urgency ?? 'normal'}`,
+        `--icon=${options.icon ?? APP_ID}`,
+        '--',
+        options.title,
+        options.body,
+    ];
+}
+
 export function sendDesktopNotification(options: {
     title: string;
     body: string;
@@ -45,18 +62,11 @@ export function sendDesktopNotification(options: {
         return;
     }
 
-    const urgency = options.urgency ?? 'normal';
-    const icon = options.icon ?? APP_ID;
-
     try {
-        const child = spawn(
-            'notify-send',
-            ['--app-name=Proton Drive', `--urgency=${urgency}`, `--icon=${icon}`, options.title, options.body],
-            {
-                detached: true,
-                stdio: 'ignore',
-            },
-        );
+        const child = spawn('notify-send', notifySendArgs(options), {
+            detached: true,
+            stdio: 'ignore',
+        });
         child.on('error', () => {});
         child.unref();
     } catch {
@@ -96,6 +106,7 @@ export async function sendActionNotification(options: {
         `--icon=${options.icon ?? APP_ID}`,
         '--wait',
         ...options.actions.map((action) => `--action=${action.key}=${action.label}`),
+        '--',
         options.title,
         options.body,
     ];
