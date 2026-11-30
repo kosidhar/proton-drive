@@ -5,8 +5,11 @@ import {
     existsSync,
     mkdirSync,
     mkdtempSync,
+    readdirSync,
     readFileSync,
     rmSync,
+    statSync,
+    symlinkSync,
     writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -15,6 +18,10 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dir, '..');
 const APPRUN = path.join(ROOT, 'packaging/linux/appimage/AppRun');
 const APP_ID = 'io.github.kosidhar.ProtonDrive';
+
+const KIO = 'kio/servicemenus/protondrive.desktop';
+const NAUTILUS = 'nautilus-python/extensions/kosidhar_protondrive_nautilus.py';
+const NEMO = 'nemo-python/extensions/proton_drive_nemo.py';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -47,6 +54,9 @@ interface Env {
     home: string;
     data: string;
     calls: string;
+    /** The host's /usr (PROTONDRIVE_HOST_ROOT) and its data folders (XDG_DATA_DIRS), both empty. */
+    host: string;
+    sys: string;
 }
 
 function fakeAppDir(): Env {
@@ -77,13 +87,33 @@ function fakeAppDir(): Env {
             path.join(share, 'icons/hicolor/scalable/mimetypes', n),
         );
     }
+    // The file manager integration the package stages, as the AppImage carries it
+    for (const [from, to] of [
+        ['linux/dolphin/protondrive.desktop', KIO],
+        ['linux/nautilus/proton_drive_nautilus.py', NAUTILUS],
+        ['linux/nemo/proton_drive_nemo.py', NEMO],
+    ]) {
+        mkdirSync(path.dirname(path.join(share, to)), { recursive: true });
+        copyFileSync(path.join(ROOT, from), path.join(share, to));
+    }
+    mkdirSync(path.join(share, 'icons/hicolor/scalable/emblems'), { recursive: true });
+    for (const e of readdirSync(path.join(ROOT, 'linux/icons/emblems'))) {
+        copyFileSync(
+            path.join(ROOT, 'linux/icons/emblems', e),
+            path.join(share, 'icons/hicolor/scalable/emblems', e),
+        );
+    }
     copyFileSync(APPRUN, path.join(appDir, 'AppRun'));
     chmodSync(path.join(appDir, 'AppRun'), 0o755);
     const home = path.join(root, 'home');
     const data = path.join(root, 'data');
     mkdirSync(home);
     mkdirSync(data);
-    return { appDir, home, data, calls };
+    const host = path.join(root, 'host');
+    const sys = path.join(root, 'sys');
+    mkdirSync(host);
+    mkdirSync(sys);
+    return { appDir, home, data, calls, host, sys };
 }
 
 function run(env: Env, args: string[], extra: Record<string, string> = {}) {
@@ -91,6 +121,8 @@ function run(env: Env, args: string[], extra: Record<string, string> = {}) {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
         HOME: env.home,
         XDG_DATA_HOME: env.data,
+        PROTONDRIVE_HOST_ROOT: env.host,
+        XDG_DATA_DIRS: env.sys,
         ...extra,
     };
     const p = Bun.spawnSync(['sh', path.join(env.appDir, 'AppRun'), ...args], {
@@ -116,6 +148,31 @@ const desktopPath = (env: Env) => path.join(env.data, `applications/${APP_ID}.Op
 const mimePath = (env: Env) => path.join(env.data, `mime/packages/${APP_ID}.xml`);
 const iconPath = (env: Env, k: string) =>
     path.join(env.data, `icons/hicolor/scalable/mimetypes/application-vnd.proton.${k}.svg`);
+const recordPath = (env: Env) => path.join(env.data, 'proton-drive-ubuntu/appimage');
+const isExec = (f: string) => (statSync(f).mode & 0o111) !== 0;
+/** Pretends the host has nautilus-python and/or nemo-python installed. */
+function withBindings(env: Env, ...which: ('nautilus' | 'nemo')[]): void {
+    for (const w of which) {
+        const dir = path.join(
+            env.host,
+            `usr/lib/x86_64-linux-gnu/${w}/extensions-${w === 'nemo' ? '3.0' : '4'}`,
+        );
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(path.join(dir, `lib${w}-python.so`), '');
+    }
+}
+/** Pretends a package or `install.sh --user` is installed. */
+function withPackage(env: Env, how: 'bin' | 'userbin' | 'kio' | 'nautilus' | 'nemo'): void {
+    const put = (f: string) => {
+        mkdirSync(path.dirname(f), { recursive: true });
+        writeFileSync(f, 'package\n', { mode: 0o755 });
+    };
+    if (how === 'bin') put(path.join(env.host, 'usr/bin/protondrive'));
+    if (how === 'userbin') put(path.join(env.home, '.local/bin/protondrive'));
+    if (how === 'kio') put(path.join(env.sys, KIO));
+    if (how === 'nautilus') put(path.join(env.sys, NAUTILUS));
+    if (how === 'nemo') put(path.join(env.sys, NEMO));
+}
 const callLines = (env: Env) =>
     existsSync(env.calls) ? readFileSync(env.calls, 'utf8').trim().split('\n') : [];
 
@@ -243,6 +300,225 @@ describe('AppImage AppRun', () => {
         const env = fakeAppDir();
         stub(path.join(env.appDir, 'usr/bin/protondrive'), 'exit 7');
         expect(run(env, ['x'], { APPIMAGE: appImage(), XDG_DATA_HOME: readOnlyDir() }).code).toBe(7);
+    });
+
+    const kioPath = (env: Env) => path.join(env.data, KIO);
+    const extPath = (env: Env, which: string) => path.join(env.data, which);
+    const escaped = (p: string) => p.replace(/\\/g, '\\\\\\\\').replace(/["`$]/g, (c) => '\\\\' + c);
+
+    test('(h) a fresh run writes the Dolphin menu: executable, quoted, with TryExec', () => {
+        const env = fakeAppDir();
+        const ai = appImage();
+        run(env, ['x'], { APPIMAGE: ai });
+        const k = kioPath(env);
+        expect(isExec(k)).toBe(true);
+        const text = readFileSync(k, 'utf8');
+        const q = escaped(ai);
+        expect(text).toContain(`Exec="${q}" pin --notify %F\n`);
+        expect(text).toContain(`Exec="${q}" free --notify %F\n`);
+        expect(text).toContain(`Exec="${q}" hide --notify %F\n`);
+        expect(text).toContain(`Exec="${q}" --share %f\n`);
+        expect(text).toContain(`Exec="${q}" sync\n`);
+        expect(text).toContain(`Exec="${q}" --tab home\n`);
+        expect(text).not.toMatch(/^Exec=protondrive/m);
+        expect(text).toContain(`TryExec=${ai}\n`);
+        // Both keys are in the main group, not in an action's
+        const main = text.split('[Desktop Action')[0];
+        expect(main).toContain('TryExec=');
+        expect(main).toContain('X-Kosidhar-AppImage=true');
+        // everything else is the packaged menu
+        expect(text).toContain('Actions=ProtonDriveKeep;');
+        expect(text).toContain('X-KDE-Submenu=Proton Drive');
+    });
+
+    test.skipIf(!hasGio)('(h2) GLib reads the Dolphin menu and its TryExec back', () => {
+        const env = fakeAppDir();
+        const ai = path.join(tmp(), 'My Apps', 'kosidhar "q" $x `y` \\z.AppImage');
+        mkdirSync(path.dirname(ai));
+        writeFileSync(ai, 'x', { mode: 0o755 });
+        run(env, [], { APPIMAGE: ai });
+        const script = [
+            'import sys',
+            'import gi',
+            'gi.require_version("Gio", "2.0")',
+            'from gi.repository import Gio, GLib',
+            'kf = GLib.KeyFile()',
+            'kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE)',
+            'print(kf.get_string("Desktop Entry", "TryExec"))',
+            'print(GLib.shell_parse_argv(kf.get_string("Desktop Action ProtonDriveKeep", "Exec"))[1][0])',
+        ].join('\n');
+        const out = Bun.spawnSync(['python3', '-I', '-W', 'ignore', '-c', script, kioPath(env)])
+            .stdout.toString()
+            .split('\n');
+        expect(out[0]).toBe(ai);
+        expect(out[1]).toBe(ai);
+    });
+
+    test('(i) the Nemo and Nautilus extensions are written only where their bindings are installed', () => {
+        const none = fakeAppDir();
+        run(none, [], { APPIMAGE: appImage() });
+        expect(existsSync(extPath(none, NAUTILUS))).toBe(false);
+        expect(existsSync(extPath(none, NEMO))).toBe(false);
+        expect(existsSync(path.join(none.data, 'icons/hicolor/scalable/emblems'))).toBe(false);
+
+        const nautilusOnly = fakeAppDir();
+        withBindings(nautilusOnly, 'nautilus');
+        run(nautilusOnly, [], { APPIMAGE: appImage() });
+        expect(readFileSync(extPath(nautilusOnly, NAUTILUS), 'utf8')).toBe(
+            readFileSync(path.join(ROOT, 'linux/nautilus/proton_drive_nautilus.py'), 'utf8'),
+        );
+        expect(existsSync(extPath(nautilusOnly, NEMO))).toBe(false);
+        expect(
+            existsSync(path.join(nautilusOnly.data, 'icons/hicolor/scalable/emblems/emblem-protondrive-pinned.svg')),
+        ).toBe(true);
+
+        const nemoOnly = fakeAppDir();
+        withBindings(nemoOnly, 'nemo');
+        run(nemoOnly, [], { APPIMAGE: appImage() });
+        expect(existsSync(extPath(nemoOnly, NAUTILUS))).toBe(false);
+        expect(isExec(extPath(nemoOnly, NEMO))).toBe(false);
+        expect(readFileSync(extPath(nemoOnly, NEMO), 'utf8')).toBe(
+            readFileSync(path.join(ROOT, 'linux/nemo/proton_drive_nemo.py'), 'utf8'),
+        );
+    });
+
+    test('(j) the AppImage records its path first and then what it wrote', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus', 'nemo');
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        const lines = readFileSync(recordPath(env), 'utf8').trim().split('\n');
+        expect(lines[0]).toBe(ai);
+        expect(lines).toContain(extPath(env, NAUTILUS));
+        expect(lines).toContain(extPath(env, NEMO));
+        expect(lines.some((l) => l.endsWith('emblem-protondrive-pinned.svg'))).toBe(true);
+        // a second run changes nothing
+        const before = readFileSync(recordPath(env), 'utf8');
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(recordPath(env), 'utf8')).toBe(before);
+    });
+
+    for (const how of ['bin', 'userbin'] as const) {
+        test(`(k) with the packaged binary present (${how}) nothing of the file managers is written`, () => {
+            const env = fakeAppDir();
+            withBindings(env, 'nautilus', 'nemo');
+            withPackage(env, how);
+            const r = run(env, ['open-doc', 'x'], { APPIMAGE: appImage() });
+            expect(r.out).toBe('cli:open-doc x');
+            expect(existsSync(kioPath(env))).toBe(false);
+            expect(existsSync(extPath(env, NAUTILUS))).toBe(false);
+            expect(existsSync(extPath(env, NEMO))).toBe(false);
+            expect(existsSync(recordPath(env))).toBe(false);
+            // the Docs and Sheets handler is still registered
+            expect(existsSync(desktopPath(env))).toBe(true);
+        });
+    }
+
+    test('(k2) a packaged copy of one piece blocks only that piece', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus', 'nemo');
+        withPackage(env, 'kio');
+        withPackage(env, 'nautilus');
+        run(env, [], { APPIMAGE: appImage() });
+        expect(existsSync(kioPath(env))).toBe(false);
+        expect(existsSync(extPath(env, NAUTILUS))).toBe(false);
+        expect(existsSync(extPath(env, NEMO))).toBe(true);
+    });
+
+    test('(k3) installing a package later takes back what the AppImage wrote, and only that', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus');
+        run(env, [], { APPIMAGE: appImage() });
+        expect(existsSync(kioPath(env))).toBe(true);
+        // a file of the user's, in the same folder
+        const keep = extPath(env, 'nautilus-python/extensions/mine.py');
+        writeFileSync(keep, 'mine');
+        withPackage(env, 'userbin');
+        run(env, [], { APPIMAGE: appImage() });
+        expect(existsSync(kioPath(env))).toBe(false);
+        expect(existsSync(extPath(env, NAUTILUS))).toBe(false);
+        expect(existsSync(recordPath(env))).toBe(false);
+        expect(existsSync(path.join(env.data, 'icons/hicolor/scalable/emblems/emblem-protondrive-pinned.svg'))).toBe(false);
+        expect(readFileSync(keep, 'utf8')).toBe('mine');
+    });
+
+    test('(l) a file the AppImage did not write is never overwritten, even when it is a link', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus', 'nemo');
+        mkdirSync(path.dirname(kioPath(env)), { recursive: true });
+        writeFileSync(kioPath(env), '[Desktop Entry]\nType=Service\n', { mode: 0o755 });
+        mkdirSync(path.dirname(extPath(env, NAUTILUS)), { recursive: true });
+        writeFileSync(extPath(env, NAUTILUS), '# the user\'s own\n');
+        const target = path.join(tmp(), 'real.py');
+        writeFileSync(target, '# linked\n');
+        mkdirSync(path.dirname(extPath(env, NEMO)), { recursive: true });
+        symlinkSync(target, extPath(env, NEMO));
+        run(env, [], { APPIMAGE: appImage() });
+        expect(readFileSync(kioPath(env), 'utf8')).toBe('[Desktop Entry]\nType=Service\n');
+        expect(readFileSync(extPath(env, NAUTILUS), 'utf8')).toBe("# the user's own\n");
+        expect(readFileSync(target, 'utf8')).toBe('# linked\n');
+        expect(readFileSync(recordPath(env), 'utf8')).not.toContain('kosidhar_protondrive_nautilus.py');
+        // and a later run (a package-less one again) still leaves them
+        run(env, [], { APPIMAGE: appImage() });
+        expect(readFileSync(extPath(env, NAUTILUS), 'utf8')).toBe("# the user's own\n");
+    });
+
+    test('(m) a moved AppImage rewrites the menu and the record; a newer one replaces its extension copies', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus', 'nemo');
+        run(env, [], { APPIMAGE: appImage() });
+        const other = path.join(tmp(), 'new place.AppImage');
+        writeFileSync(other, 'x', { mode: 0o755 });
+        // a newer AppImage carries newer extension files
+        const share = path.join(env.appDir, 'usr/share');
+        writeFileSync(path.join(share, NAUTILUS), '# newer nautilus\n');
+        writeFileSync(path.join(share, NEMO), '# newer nemo\n');
+        run(env, [], { APPIMAGE: other });
+        const k = readFileSync(kioPath(env), 'utf8');
+        expect(k).toContain(`Exec="${other}" pin --notify %F\n`);
+        expect(k).toContain(`TryExec=${other}\n`);
+        expect(isExec(kioPath(env))).toBe(true);
+        expect(readFileSync(extPath(env, NAUTILUS), 'utf8')).toBe('# newer nautilus\n');
+        expect(readFileSync(extPath(env, NEMO), 'utf8')).toBe('# newer nemo\n');
+        expect(readFileSync(recordPath(env), 'utf8').split('\n')[0]).toBe(other);
+    });
+
+    test('(m2) a menu that lost its executable bit gets it back', () => {
+        const env = fakeAppDir();
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        chmodSync(kioPath(env), 0o644);
+        run(env, [], { APPIMAGE: ai });
+        expect(isExec(kioPath(env))).toBe(true);
+    });
+
+    test('(n) a path with a percent sign writes none of the file manager files', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus');
+        const d = path.join(tmp(), '100%');
+        mkdirSync(d);
+        const ai = path.join(d, 'a.AppImage');
+        writeFileSync(ai, 'x', { mode: 0o755 });
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(kioPath(env))).toBe(false);
+        expect(existsSync(recordPath(env))).toBe(false);
+    });
+
+    test('(o) an unwritable data folder still launches the app with the file managers enabled', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus', 'nemo');
+        const r = run(env, ['x'], { APPIMAGE: appImage(), XDG_DATA_HOME: readOnlyDir() });
+        expect(r.code).toBe(0);
+        expect(r.out).toBe('cli:x');
+    });
+
+    test('(p) --share and --tab reach the app; the other arguments still reach the command line tool', () => {
+        const env = fakeAppDir();
+        expect(run(env, ['--share', '/a b/c']).out).toBe('gui:--share /a b/c');
+        expect(run(env, ['--tab', 'home']).out).toBe('gui:--tab home');
+        expect(run(env, ['pin', '--notify', '/x']).out).toBe('cli:pin --notify /x');
+        expect(run(env, ['sync']).out).toBe('cli:sync');
+        expect(run(env, ['--screenshot', 'x']).out).toBe('gui:--screenshot x');
     });
 
     test('package.sh copies AppRun from its own file', () => {

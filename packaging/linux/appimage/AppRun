@@ -1,12 +1,131 @@
 #!/bin/sh
 SELF="$(readlink -f "$0")"
 HERE="${SELF%/*}"
+# The host's data folders as they were, before this AppImage's is added: the file manager
+# integration looks there for a packaged install.
+HOST_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export PATH="${HERE}/usr/bin:${PATH}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
+# The file managers (#554). Dolphin's menu and the Nemo and Nautilus extensions all point at this
+# AppImage, and are offered once: a packaged or `install.sh --user` install (its `protondrive` on
+# the host) is left alone, and what an earlier run wrote is taken back. What this run writes is
+# listed after the first line of the record `proton-drive-ubuntu/appimage`, and only a listed file
+# is ever replaced or removed. The record is also how the extensions find the AppImage, because
+# Files and Nemo don't have $APPIMAGE. Uses $data, $share, $q and $t of integrate.
+integrate_file_managers() {
+  case "$data" in *'
+'*) return 0 ;; esac
+  rec="$data/proton-drive-ubuntu/appimage"
+  host="${PROTONDRIVE_HOST_ROOT:-}" # a test hook: a fake root for the host's /usr
+  kio=kio/servicemenus/protondrive.desktop
+  km="$data/$kio"
+  other=
+  for b in "$HOME/.local/bin/protondrive" "$host/usr/bin/protondrive" "$host/usr/local/bin/protondrive"; do
+    [ -e "$b" ] && other=1
+  done
+
+  owns() { [ -f "$rec" ] && sed 1d "$rec" | grep -qxF -- "$1"; }
+  ours_km() { [ -f "$km" ] && [ ! -L "$km" ] && grep -qx 'X-Kosidhar-AppImage=true' "$km"; }
+  mine="$(sed 1d "$rec" 2>/dev/null)"
+
+  if [ -n "$other" ]; then
+    # Another install is here: take back what an earlier run wrote.
+    printf '%s\n' "$mine" | while IFS= read -r f; do
+      case "$f" in "$data"/*) [ -n "$f" ] && rm -f "$f" ;; esac
+    done
+    ours_km && rm -f "$km"
+    rm -f "$rec"
+    return 0
+  fi
+
+  mark() { owns "$1" || mine="$mine
+$1"; }
+  # Copy one of the AppImage's files as ours, never over a file we didn't write.
+  own_put() {
+    [ -L "$2" ] && return 1
+    [ -e "$2" ] && { owns "$2" || return 1; }
+    if ! cmp -s "$1" "$2"; then
+      mkdir -p "${2%/*}" && cp "$1" "$2.$$" && chmod "$3" "$2.$$" && mv "$2.$$" "$2" || { rm -f "$2.$$"; return 1; }
+    fi
+    chmod "$3" "$2"
+    mark "$2"
+  }
+  has_lib() {
+    for f in "$host"/usr/lib*/$1 "$host"/usr/lib/*/$1 "$host"/usr/local/lib*/$1; do
+      [ -e "$f" ] && return 0
+    done
+    return 1
+  }
+  # A packaged copy in the host's data folders (not this AppImage's).
+  packaged() {
+    oldifs="$IFS"
+    IFS=:
+    for d in $HOST_DATA_DIRS; do
+      [ -n "$d" ] && [ -e "$d/$1" ] && { IFS="$oldifs"; return 0; }
+    done
+    IFS="$oldifs"
+    return 1
+  }
+
+  # Dolphin: the packaged menu with its commands pointing at this AppImage. TryExec hides it once
+  # the AppImage is gone. Plasma 6 shows a user's service menu only when it is executable.
+  if ! packaged "$kio" && [ ! -L "$km" ] && { [ ! -e "$km" ] || ours_km; }; then
+    if mkdir -p "${km%/*}" && {
+      while IFS= read -r line; do
+        case "$line" in
+          Type=Service) printf 'Type=Service\nTryExec=%s\nX-Kosidhar-AppImage=true\n' "$t" ;;
+          'Exec=protondrive-gui '*) printf 'Exec="%s" %s\n' "$q" "${line#Exec=protondrive-gui }" ;;
+          'Exec=protondrive '*) printf 'Exec="%s" %s\n' "$q" "${line#Exec=protondrive }" ;;
+          *) printf '%s\n' "$line" ;;
+        esac
+      done < "$share/$kio"
+    } > "$km.$$"; then
+      if cmp -s "$km.$$" "$km"; then
+        rm -f "$km.$$"
+      else
+        chmod 755 "$km.$$" && mv "$km.$$" "$km" || rm -f "$km.$$"
+      fi
+      [ -f "$km" ] && chmod 755 "$km"
+    else
+      rm -f "$km.$$"
+    fi
+  fi
+
+  # Nemo and Nautilus: their extensions, only where the Python bindings are installed.
+  fm=
+  n=nautilus-python/extensions/kosidhar_protondrive_nautilus.py
+  if has_lib 'nautilus/extensions-*/libnautilus-python.so' && ! packaged "$n"; then
+    own_put "$share/$n" "$data/$n" 644 && fm=1
+  fi
+  n=nemo-python/extensions/proton_drive_nemo.py
+  if has_lib 'nemo/extensions-*/libnemo-python.so' && ! packaged "$n"; then
+    own_put "$share/$n" "$data/$n" 644 && fm=1
+  fi
+  if [ -n "$fm" ]; then
+    for e in "$share"/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg; do
+      [ -f "$e" ] && own_put "$e" "$data/icons/hicolor/scalable/emblems/${e##*/}" 644
+    done
+  fi
+
+  # The record: the AppImage, then what we wrote. All or nothing.
+  mkdir -p "${rec%/*}" || return 0
+  {
+    printf '%s\n' "$APPIMAGE"
+    printf '%s\n' "$mine" | sed '/^$/d'
+  } > "$rec.$$" 2>/dev/null || { rm -f "$rec.$$"; return 0; }
+  if cmp -s "$rec.$$" "$rec"; then
+    rm -f "$rec.$$"
+  else
+    mv "$rec.$$" "$rec" || rm -f "$rec.$$"
+  fi
+  return 0
+}
+
 # Desktop integration: an AppImage installs nothing on the host, so register the
 # Proton Docs and Sheets file types and their open handler in the user's data
-# folder. Best effort: any failure is ignored and the app always starts.
+# folder, and the file manager integration. Best effort: any failure is ignored
+# and the app always starts.
 integrate() {
   [ -n "$APPIMAGE" ] && [ -f "$APPIMAGE" ] || return 0
   # A newline cannot go in Exec, and GLib refuses any entry whose Exec path has a %.
@@ -33,12 +152,12 @@ integrate() {
   # string escaping is applied before the quoting rules, so a literal backslash
   # is written as four, and " ` $ as two backslashes plus the character. An entry
   # without our marker belongs to install.sh or a package and is never touched.
+  q="$(printf '%s' "$APPIMAGE" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g')"
+  # TryExec is a plain string (no quoting): only \ and a leading space are escaped.
+  # GLib ignores the entry once the AppImage is gone, so a system handler wins again.
+  t="$(printf '%s' "$APPIMAGE" | sed -e 's/\\/\\\\/g' -e 's/^ /\\s/')"
   desktop="$data/applications/$id.OpenDoc.desktop"
   if [ ! -e "$desktop" ] || grep -qx 'X-Kosidhar-AppImage=true' "$desktop"; then
-    q="$(printf '%s' "$APPIMAGE" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g')"
-    # TryExec is a plain string (no quoting): only \ and a leading space are escaped.
-    # GLib ignores the entry once the AppImage is gone, so a system handler wins again.
-    t="$(printf '%s' "$APPIMAGE" | sed -e 's/\\/\\\\/g' -e 's/^ /\\s/')"
     mkdir -p "${desktop%/*}" || return 0
     {
       while IFS= read -r line; do
@@ -59,6 +178,8 @@ integrate() {
     fi
   fi
 
+  integrate_file_managers
+
   [ -n "$changed" ] || return 0
   if command -v update-mime-database >/dev/null; then
     update-mime-database "$data/mime" >/dev/null 2>&1
@@ -70,7 +191,12 @@ integrate() {
 }
 integrate >/dev/null 2>&1 </dev/null
 
-if [ $# -gt 0 ] && [ "$1" != "--screenshot" ] && [ "$1" != "--version" ] && [ "$1" != "--help" ] && [ "$1" != "-h" ]; then
+# The file managers' Share and Status & Settings items run `<AppImage> --share <path>` and
+# `<AppImage> --tab home`: those are the app's, not the command line tool's.
+case "${1:-}" in
+  --share | --tab | --screenshot | --version | --help | -h) exec "${HERE}/usr/bin/protondrive-gui" "$@" ;;
+esac
+if [ $# -gt 0 ]; then
   exec "${HERE}/usr/bin/protondrive" "$@"
 else
   exec "${HERE}/usr/bin/protondrive-gui" "$@"
