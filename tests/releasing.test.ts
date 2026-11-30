@@ -70,4 +70,75 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(limit('packaging/linux/verify-release.sh')).toBe('2.35');
         expect(limit('packaging/linux/package.sh')).toBe(limit('packaging/linux/verify-release.sh'));
     });
+
+    test('verify-release.sh checks 32-bit CPIO and RPM header modes for rpm-ostree and INSTALL.md documents Fedora Atomic (#552)', () => {
+        const sh = read('packaging/linux/verify-release.sh');
+        expect(sh).toContain('FILEMODES:octal');
+        expect(sh).toContain('rpm2cpio');
+        expect(sh).toContain('check-rpm-modes.py');
+        expect(sh).toContain('rpm-ostree');
+
+        const install = read('docs/INSTALL.md');
+        const section = install.split(/^## Fedora Atomic/m)[1]?.split(/^## /m)[0] ?? '';
+        expect(section).toContain('rpm-ostree install ./kosidhar-protondrive-<version>-linux-x86_64.rpm');
+        expect(section).toMatch(/reboot/i);
+        expect(section).toContain('#appimage-any-distribution-nothing-to-install');
+
+        // Build minimal newc (070701) CPIO streams to verify check-rpm-modes.py accepts clean modes and rejects
+        // 32-bit stray bits such as Go's fs.ModeDir (0x80000000) that rpm-ostree fails on (#552).
+        const cpioEntry = (name: string, mode: number, data = ''): Buffer => {
+            const nameBuf = Buffer.from(`${name}\0`, 'utf8');
+            const dataBuf = Buffer.from(data, 'utf8');
+            const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+            const header = Buffer.from(
+                '070701' +
+                    hex(0) + // ino
+                    hex(mode) +
+                    hex(0) + // uid
+                    hex(0) + // gid
+                    hex(1) + // nlink
+                    hex(0) + // mtime
+                    hex(dataBuf.length) +
+                    hex(0) + // devmajor
+                    hex(0) + // devminor
+                    hex(0) + // rdevmajor
+                    hex(0) + // rdevminor
+                    hex(nameBuf.length) +
+                    hex(0), // check
+                'ascii',
+            );
+            const pad = (len: number) => Buffer.alloc((4 - (len % 4)) % 4);
+            return Buffer.concat([header, nameBuf, pad(header.length + nameBuf.length), dataBuf, pad(dataBuf.length)]);
+        };
+        const runChecker = (payload: Buffer) =>
+            Bun.spawnSync(['python3', path.join(root, 'packaging/linux/check-rpm-modes.py')], {
+                stdin: payload,
+                stdout: 'pipe',
+                stderr: 'pipe',
+            });
+
+        const good = Buffer.concat([
+            cpioEntry('./usr/share/protondrive', 0o040755),
+            cpioEntry('./usr/bin/protondrive', 0o100755, 'bin'),
+            cpioEntry('./usr/share/protondrive/readme', 0o100644, 'hi'),
+            cpioEntry('./usr/share/protondrive/link', 0o120777, 'readme'),
+            cpioEntry('TRAILER!!!', 0),
+        ]);
+        const goodRes = runChecker(good);
+        expect(goodRes.exitCode).toBe(0);
+        expect(goodRes.stdout.toString()).toContain('cpio-ok: 4');
+
+        // 0x800041ed = Go fs.ModeDir (0x80000000) | 040755 — the exact v0.1.0 bug that rpm-ostree rejected
+        const badUpperBit = Buffer.concat([
+            cpioEntry('./usr/share/licenses/kosidhar-protondrive', 0x800041ed),
+            cpioEntry('TRAILER!!!', 0),
+        ]);
+        const badRes = runChecker(badUpperBit);
+        expect(badRes.exitCode).toBe(1);
+        expect(badRes.stdout.toString()).toContain('0x800041ed');
+
+        // Truncated stream (missing TRAILER!!!) and empty archive must also fail
+        expect(runChecker(cpioEntry('./usr/bin/protondrive', 0o100755)).exitCode).toBe(1);
+        expect(runChecker(cpioEntry('TRAILER!!!', 0)).exitCode).toBe(1);
+    });
 });
