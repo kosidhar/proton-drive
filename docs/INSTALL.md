@@ -46,10 +46,9 @@ The `.rpm` is built and checked less often than the `.deb`. Please report anythi
 
 ## Arch Linux and Manjaro
 
-Download the release's `.tar.gz`, and the PKGBUILD from the same release's tag:
-`https://github.com/kosidhar/proton-drive/raw/v<version>/packaging/linux/arch/PKGBUILD`. The one on `main` may already
-be for a newer version ([#535](https://github.com/kosidhar/proton-drive/issues/535)). Put both in one folder and run `makepkg -si` there. For the Files integration and the
-tray icon, install `nautilus-python` and `libayatana-appindicator`.
+Download `kosidhar-protondrive-<version>-linux-x86_64.tar.gz` and `PKGBUILD` from the same release on the
+[Releases](https://github.com/kosidhar/proton-drive/releases) page, put both in one folder, and run `makepkg -si`
+there. For the Files integration and the tray icon, install `nautilus-python` and `libayatana-appindicator`.
 
 ## AppImage (any distribution, nothing to install)
 
@@ -140,7 +139,7 @@ packages come from:
 ./packaging/linux/package.sh
 ```
 
-It writes the `.deb`, `.rpm`, AppImage and tarball to `dist/release/`.
+It writes the `.deb`, `.rpm`, AppImage, tarball and Arch `PKGBUILD` to `dist/release/`.
 - **Docker:** it needs Docker, because the app and the drive helper are built in an Ubuntu 22.04 container
   (`packaging/linux/build-portable.sh`). That's what lets the packages run on glibc 2.35 and newer.
 - **The glibc floor:** the packages declare the newest glibc their binaries need, and the build stops if that is newer

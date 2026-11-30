@@ -19,6 +19,8 @@ GLIBC_LIMIT=2.35
 VERSION="${1:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/package.json")}"
 DEB="kosidhar-protondrive-$VERSION-linux-amd64.deb"
 RPM="kosidhar-protondrive-$VERSION-linux-x86_64.rpm"
+TAR="kosidhar-protondrive-$VERSION-linux-x86_64.tar.gz"
+PKGBUILD_FILE="PKGBUILD"
 IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"
 RPM_IMAGES="${RPM_IMAGES:-fedora:latest}"
 # The only folders the packages may own, at 0755 (#548): every other folder belongs to the system or another package
@@ -28,7 +30,7 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is needed to check the release" >&2
   exit 1
 fi
-for pkg in "$DEB" "$RPM"; do
+for pkg in "$DEB" "$RPM" "$TAR" "$PKGBUILD_FILE"; do
   if [ ! -f "$DIST/$pkg" ]; then
     echo "error: $DIST/$pkg is missing: run packaging/linux/package.sh first" >&2
     exit 1
@@ -125,9 +127,29 @@ for image in $RPM_IMAGES; do
   printf '%s\n' "$out" | sed 's/^/    /'
 done
 
-if [ "$failed" = 0 ]; then
-  echo "==> $DEB and $RPM are ready to publish"
+# 4. Arch PKGBUILD matches this version, lists only x86_64, and points to the release tarball (#535)
+pkgbuild_ok=1
+if ! grep -Fqx "pkgver=$VERSION" "$DIST/$PKGBUILD_FILE"; then
+  echo "FAIL PKGBUILD: pkgver does not match $VERSION"
+  pkgbuild_ok=0
+fi
+if ! grep -Fqx "arch=('x86_64')" "$DIST/$PKGBUILD_FILE" || grep -Fq "aarch64" "$DIST/$PKGBUILD_FILE"; then
+  echo "FAIL PKGBUILD: arch must list only x86_64"
+  pkgbuild_ok=0
+fi
+if ! grep -Fqx 'source=("kosidhar-protondrive-${pkgver}-linux-${CARCH}.tar.gz")' "$DIST/$PKGBUILD_FILE"; then
+  echo "FAIL PKGBUILD: source does not reference $TAR"
+  pkgbuild_ok=0
+fi
+if [ "$pkgbuild_ok" = 1 ]; then
+  echo "PASS PKGBUILD: matches $VERSION, lists only x86_64, and references $TAR"
 else
-  echo "==> do not publish $DEB or $RPM: see the failures above" >&2
+  failed=1
+fi
+
+if [ "$failed" = 0 ]; then
+  echo "==> $DEB, $RPM, $TAR and $PKGBUILD_FILE are ready to publish"
+else
+  echo "==> do not publish $DEB, $RPM, $TAR or $PKGBUILD_FILE: see the failures above" >&2
 fi
 exit "$failed"
