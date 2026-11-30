@@ -110,10 +110,15 @@ const SETTLE_QUIET_MS = 2000;
 // How many local changes are handled at once: enough to keep uploads going, few enough that a large folder copied in
 // doesn't start thousands of hashes and uploads together (#90)
 const LOCAL_CHANGE_CONCURRENCY = 6;
-// How many listings of a folder's subfolders are fetched ahead at once, while the pass is busy with the folder's files and
-// the subfolders before them: each costs round trips, and a tree of many small folders (a show's episodes, a game) otherwise
-// waits on one after another. Fetching is all it does: each listing is recorded and acted on when the pass reaches its folder.
-const LISTING_PREFETCH_CONCURRENCY = 16;
+// How many listings of the subfolders a sync pass goes into next are fetched ahead of it, while it is busy with the one
+// before them: each costs round trips, and a tree of many small folders (a show's episodes, a game) otherwise waits on
+// one after another (#561). Fetching is all that happens ahead: each listing is recorded and acted on when the pass gets
+// to its folder, in the pass's own order. Few, as each is held until then, and is of use only if it is still fresh then.
+const LISTINGS_AHEAD = 4;
+// A listing fetched ahead is used only if it was asked for at most this long before the pass gets to its folder, and no
+// event from Proton Drive has come in since; otherwise the folder is listed again then. So it is at most this much older
+// than one asked for then, as the listing a folder's last items are synced by is when its first take that long.
+const LISTING_AHEAD_MAX_AGE_MS = 5_000;
 // How many new files a sync pass downloads at once in one folder: a file Proton Drive has that this computer has neither
 // a copy nor a record of. Each costs round trips before its first byte, so one at a time leaves the connection idle on
 // folders of many small files (a game, a first sync). Everything else in a folder stays one at a time, in its order.
@@ -372,6 +377,25 @@ export type AvailabilityAction = 'pin' | 'free' | 'hide' | 'unhide';
 const AVAILABILITY_ACTIONS: readonly string[] = ['pin', 'free', 'hide', 'unhide'] satisfies AvailabilityAction[];
 // How often a sync pass also crawls the folders that are online-only here (see reconcilePasses)
 const ONLINE_ONLY_CRAWL_EVERY = 10;
+// The listing of a subfolder a sync pass goes into next, fetched ahead of it (see LISTINGS_AHEAD). `children` is null if
+// it was never asked for (the pass got there first, moved on, or was paused or ended) or failed: the pass lists the folder
+// itself then. `askedAt` and `eventsAt` are the clocks and the count of Proton Drive's events when it was asked for.
+interface ListingAhead {
+    node: NodeEntity;
+    started: boolean;
+    cancelled: boolean;
+    askedAt: ListingAheadClocks;
+    eventsAt: number;
+    children: Promise<NodeEntity[] | null>;
+}
+
+// A listing fetched ahead is timed by two clocks (see freshListingAhead): the wall clock, which goes on while the computer
+// sleeps but can be set back or on, and the monotonic one, which can't, but stands still while it sleeps
+interface ListingAheadClocks {
+    wall: number;
+    monotonic: number;
+}
+
 // A remote folder absent from this computer, found by a sync pass
 interface OnlineOnlyFolder {
     node: NodeEntity;
@@ -451,9 +475,14 @@ export class ProtonDriveSyncEngine {
     private roomRefusalLoggedAt: number | null = null;
     // Local changes handled at once, and the look of each path waiting for its turn (see handleLocalFileChange)
     private readonly localChangeSlots: Slots;
-    // Listings of subfolders fetched ahead (see LISTING_PREFETCH_CONCURRENCY)
-    private readonly listingSlots: Slots;
-    private readonly listingPrefetch: number;
+    // Listings of the subfolders a sync pass goes into next, fetched ahead of it (see LISTINGS_AHEAD): how many, at most
+    // that many on their way at once (at any depth), and the clocks their age is told by
+    private readonly listingsAhead: number;
+    private readonly listingAheadSlots: Slots;
+    private readonly listingAheadNow: () => ListingAheadClocks;
+    // Events from Proton Drive come in so far: a listing fetched ahead is not used once one has come in since it was
+    // asked for (see freshListingAhead)
+    private driveEventsReceived = 0;
     // New files a sync pass downloads at once (see NEW_DOWNLOAD_CONCURRENCY)
     private readonly newDownloadSlots: Slots;
     private readonly localWaiting = new Map<string, Promise<void>>();
@@ -576,8 +605,9 @@ export class ProtonDriveSyncEngine {
             askWithActions?: typeof sendActionNotification;
             // How many local changes are handled at once (LOCAL_CHANGE_CONCURRENCY; for tests)
             localChangeConcurrency?: number;
-            // How many subfolder listings are fetched ahead at once (LISTING_PREFETCH_CONCURRENCY; 0: none; for tests)
-            listingPrefetchConcurrency?: number;
+            // Listings a sync pass fetches ahead (see LISTINGS_AHEAD): how many (0: none), and the clocks their age is
+            // told by (Date.now and the monotonic performance.now by default); for tests
+            listingsAhead?: { count?: number; now?: () => ListingAheadClocks };
             // How many new files a sync pass downloads at once in one folder (NEW_DOWNLOAD_CONCURRENCY; for tests)
             newDownloadConcurrency?: number;
             // For tests: when the coalesced state changes go out (see StateEvents)
@@ -610,8 +640,9 @@ export class ProtonDriveSyncEngine {
         this.index.onFoldersRemoved = (uids) => this.docs.removeInFolders(uids); // #436
         this.policy = new AvailabilityPolicy(this.stateDb.connection, this.index);
         this.localChangeSlots = new Slots(options.localChangeConcurrency ?? LOCAL_CHANGE_CONCURRENCY);
-        this.listingPrefetch = options.listingPrefetchConcurrency ?? LISTING_PREFETCH_CONCURRENCY;
-        this.listingSlots = new Slots(Math.max(1, this.listingPrefetch));
+        this.listingsAhead = options.listingsAhead?.count ?? LISTINGS_AHEAD;
+        this.listingAheadSlots = new Slots(Math.max(1, this.listingsAhead));
+        this.listingAheadNow = options.listingsAhead?.now ?? (() => ({ wall: Date.now(), monotonic: performance.now() }));
         this.newDownloadSlots = new Slots(options.newDownloadConcurrency ?? NEW_DOWNLOAD_CONCURRENCY);
         this.stateEvents = new StateEvents(options.stateEventSchedule ? { schedule: options.stateEventSchedule } : {});
         const changed = (relPath: string, subtree: boolean) =>
@@ -1808,8 +1839,12 @@ export class ProtonDriveSyncEngine {
             const remoteMap = new Map<string, NodeEntity>();
             const onlineOnly: OnlineOnlyFolder[] = [];
             const failed: SyncFailure[] = [];
+            // Its walk fetches listings ahead: drive changes wait for it to be over (see replayRemoteOps), so none reaches
+            // Proton Drive while a listing fetched ahead is held
             await this.observingLocal((since) =>
-                this.reconcileDirectoryIncremental(root, '', remoteMap, this.stateDb.getSettings(), since, onlineOnly, failed),
+                this.reconcileDirectoryIncremental(root, '', remoteMap, this.stateDb.getSettings(), since, onlineOnly, failed, {
+                    fetchAhead: true,
+                }),
             );
             // The user's confirmed deletes wait for a pass that got through everything they touch
             const confirmedTouchFailed =
@@ -3959,6 +3994,9 @@ export class ProtonDriveSyncEngine {
     }
 
     private async handleRemoteDriveEvent(event: DriveEvent): Promise<void> {
+        // Counted as soon as it comes in, whatever is done with it: Proton Drive changed, so no listing fetched before it
+        // is used (see freshListingAhead)
+        this.driveEventsReceived += 1;
         if (this.holding()) {
             return; // The pass after the move, at start(), catches up
         }
@@ -8961,6 +8999,8 @@ export class ProtonDriveSyncEngine {
 
     // Syncs a folder that is on this computer and, depth first, its subfolders that are too. Remote folders that aren't
     // here are added to `onlineOnly`, for the caller to crawl (or not) once the whole local pass is done.
+    // With fetchAhead (a sync pass's walk, not a pin's own sync), the listings of the next subfolders are fetched ahead
+    // of it (see LISTINGS_AHEAD); `fetched` is this folder's, fetched so by the folder above.
     private async reconcileDirectoryIncremental(
         folderNode: NodeEntity,
         prefix: string,
@@ -8969,8 +9009,7 @@ export class ProtonDriveSyncEngine {
         since: number,
         onlineOnly: OnlineOnlyFolder[],
         failed: SyncFailure[] = [],
-        // Its listing, fetched ahead by the folder above (see LISTING_PREFETCH_CONCURRENCY)
-        prefetched?: Promise<NodeEntity[]>,
+        walk: { fetchAhead: boolean; fetched?: ListingAhead } = { fetchAhead: false },
     ): Promise<void> {
         const liveSettings = this.stateDb.getSettings();
         if (liveSettings.paused) {
@@ -8993,7 +9032,15 @@ export class ProtonDriveSyncEngine {
         await ensureNoSymlinkDir(this.localRoot(), prefix);
 
         this.currentAction = `Listing /my-files/${prefix || ''}`;
-        const remoteChildren = await (prefetched ?? listFolderChildren(this.sdk, folderNode));
+        let remoteChildren: NodeEntity[] | null = null;
+        if (walk.fetched?.started) {
+            const children = await walk.fetched.children;
+            remoteChildren = this.freshListingAhead(walk.fetched, folderNode, children);
+        } else if (walk.fetched) {
+            walk.fetched.cancelled = true; // Still waiting for its turn: listed here at once instead
+        }
+        // Listed here unless one fetched ahead is fresh: nothing comes in between that look and the record below
+        remoteChildren ??= await listFolderChildren(this.sdk, folderNode);
         // Record the whole listing (ignored children too) before any child is reconciled
         const recorded = this.recordListing(folderNode, prefix, remoteChildren);
         const fallbackBatch = !recorded && this.passSkippedNames === null ? new SkippedNamesBatch() : undefined;
@@ -9018,35 +9065,6 @@ export class ProtonDriveSyncEngine {
 
         const localEntries = await readdir(localDirFullPath, { withFileTypes: true }).catch(() => []);
 
-        // The subfolders' listings, fetched ahead from here, while the pass is busy with this folder's files and the
-        // subfolders before them. Only of those it is to go into, as it looks now: here already, or kept here (pinned,
-        // so it is made), and neither ignored, hidden, backing off, syncing on its own nor awaiting a remote operation
-        // (what the loop below skips); one that turns out skipped just goes unused. Each is used only for the very node it
-        // was fetched for: a folder moved or replaced meanwhile is listed afresh when its turn comes. A failed fetch is
-        // that folder's listing failing, reported when its turn comes. A listing a little older than one fetched on
-        // arrival decides nothing alone: what it no longer lists is looked up in Proton Drive before anything here goes
-        // (afterGoneFromCloudPath), and what it doesn't list yet comes at the next pass.
-        const listings = new Map<string, { uid: string; listing: Promise<NodeEntity[]> }>();
-        if (this.listingPrefetch > 0) {
-            const localNames = new Set(localEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
-            for (const [name, child] of remoteChildByName) {
-                const relPath = prefix ? `${prefix}/${name}` : name;
-                const backingOff = this.failingItems.get(relPath);
-                if (
-                    child.type !== NodeType.Folder ||
-                    this.policy.hiddenBy(relPath) !== null ||
-                    !(localNames.has(name) || this.policy.isPinned(relPath) || this.policy.hasPinnedBelow(relPath)) ||
-                    this.syncingFolders.has(relPath) ||
-                    this.awaitsRemoteOp(relPath, child.uid) ||
-                    (backingOff && Date.now() < backingOff.retryAt)
-                ) {
-                    continue; // (remoteChildByName already leaves out what is ignored)
-                }
-                const listing = this.listingSlots.run(() => listFolderChildren(this.sdk, child));
-                listing.catch(() => undefined); // Not unhandled: the recursion awaits it, and reports its failure
-                listings.set(relPath, { uid: child.uid, listing });
-            }
-        }
         const localChildByName = new Map<string, { isDirectory: boolean; size: number; mtimeMs: number; ctimeMs: number }>();
         for (const entry of localEntries) {
             const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -9237,41 +9255,133 @@ export class ProtonDriveSyncEngine {
 
         await newDownloadsDone();
 
-        for (const sub of subFoldersToRecurse) {
-            const nextSettings = this.stateDb.getSettings();
-            if (nextSettings.paused) {
-                return;
-            }
-            if (
-                matchesIgnorePatterns(sub.relPath, nextSettings.ignorePatterns) ||
-                this.policy.hiddenBy(sub.relPath)?.hide === 'hidden'
-            ) {
-                if (sub.newlyCreated) {
-                    this.clearPendingUpload(sub.relPath);
+        // The listings of the next LISTINGS_AHEAD subfolders are fetched while the pass is in the one before them (by
+        // position in subFoldersToRecurse), and those not used yet are held to that many: none is left running once this
+        // folder is done, however that ends, as the folder above waits for none
+        const ahead = new Map<number, ListingAhead>();
+        const onTheirWay = new Set<Promise<unknown>>();
+        let aheadUpTo = 0; // Those before it were fetched ahead, or the pass got to them first
+        try {
+            for (const [i, sub] of subFoldersToRecurse.entries()) {
+                const fetched = ahead.get(i);
+                ahead.delete(i);
+                try {
+                    const nextSettings = this.stateDb.getSettings();
+                    if (nextSettings.paused) {
+                        return;
+                    }
+                    if (
+                        matchesIgnorePatterns(sub.relPath, nextSettings.ignorePatterns) ||
+                        this.policy.hiddenBy(sub.relPath)?.hide === 'hidden'
+                    ) {
+                        if (sub.newlyCreated) {
+                            this.clearPendingUpload(sub.relPath);
+                        }
+                        continue;
+                    }
+                    if (walk.fetchAhead) {
+                        for (aheadUpTo = Math.max(aheadUpTo, i + 1); aheadUpTo <= i + this.listingsAhead; aheadUpTo += 1) {
+                            const next = subFoldersToRecurse[aheadUpTo];
+                            if (!next) {
+                                break;
+                            }
+                            const listing = this.fetchListingAhead(next.node, next.relPath);
+                            ahead.set(aheadUpTo, listing);
+                            onTheirWay.add(listing.children);
+                            void listing.children.then(() => onTheirWay.delete(listing.children));
+                        }
+                    }
+                    try {
+                        await this.reconcileDirectoryIncremental(
+                            sub.node,
+                            sub.relPath,
+                            remoteMap,
+                            nextSettings,
+                            since,
+                            onlineOnly,
+                            failed,
+                            { fetchAhead: walk.fetchAhead, fetched },
+                        );
+                    } catch (error: unknown) {
+                        this.itemFailed(sub.relPath, error, failed); // Its listing, say: nothing in it is looked at this pass
+                        continue;
+                    } finally {
+                        if (sub.newlyCreated && !this.stateDb.getSettings().paused) {
+                            this.clearPendingUpload(sub.relPath);
+                        }
+                    }
+                    this.forgetFailure(sub.relPath);
+                } finally {
+                    if (fetched) {
+                        fetched.cancelled = true; // Not asked for now, if its turn hasn't come yet
+                    }
                 }
-                continue;
             }
-            try {
-                await this.reconcileDirectoryIncremental(
-                    sub.node,
-                    sub.relPath,
-                    remoteMap,
-                    nextSettings,
-                    since,
-                    onlineOnly,
-                    failed,
-                    listings.get(sub.relPath)?.uid === sub.node.uid ? listings.get(sub.relPath)!.listing : undefined,
-                );
-            } catch (error: unknown) {
-                this.itemFailed(sub.relPath, error, failed); // Its listing, say: nothing in it is looked at this pass
-                continue;
-            } finally {
-                if (sub.newlyCreated && !this.stateDb.getSettings().paused) {
-                    this.clearPendingUpload(sub.relPath);
-                }
+        } finally {
+            for (const listing of ahead.values()) {
+                listing.cancelled = true;
             }
-            this.forgetFailure(sub.relPath);
+            await Promise.allSettled(onTheirWay);
         }
+    }
+
+    // Asks for the listing of a subfolder a sync pass goes into next, ahead of it (see LISTINGS_AHEAD), once one of the
+    // LISTINGS_AHEAD turns is free. Not if, by then, the pass has got there or gone past it, is paused, or has ended, nor
+    // if the engine is stopping or held, or the folder is now ignored or hidden: then, as when it fails (a rate limit, say,
+    // which may well be over when the pass gets there), there is none, and the pass lists the folder itself.
+    private fetchListingAhead(node: NodeEntity, relPath: string): ListingAhead {
+        const listing: ListingAhead = {
+            node,
+            started: false,
+            cancelled: false,
+            askedAt: { wall: 0, monotonic: 0 },
+            eventsAt: 0,
+            children: Promise.resolve(null),
+        };
+        listing.children = this.listingAheadSlots.run(async () => {
+            try {
+                const settings = this.stateDb.getSettings();
+                if (
+                    listing.cancelled ||
+                    this.stopped ||
+                    this.holding() ||
+                    settings.paused ||
+                    matchesIgnorePatterns(relPath, settings.ignorePatterns) ||
+                    this.policy.hiddenBy(relPath)?.hide === 'hidden'
+                ) {
+                    return null;
+                }
+                listing.started = true;
+                listing.askedAt = this.listingAheadNow();
+                listing.eventsAt = this.driveEventsReceived;
+                return await listFolderChildren(this.sdk, node);
+            } catch (error: unknown) {
+                this.logger.debug(`Could not list ${relPath} ahead; listed again when the pass gets there: ${error}`);
+                return null;
+            }
+        });
+        return listing;
+    }
+
+    // A listing fetched ahead, if it may be used as the folder's listing now: of this very folder, and asked for at most
+    // LISTING_AHEAD_MAX_AGE_MS ago with no event from Proton Drive come in since. Anything else may have changed in it since:
+    // an item moved or trashed elsewhere, which an old listing would have the pass trash, move back or bring back here.
+    // Its age is the larger of the two clocks' (a sleep of the computer moves only the wall clock, and events from while it
+    // slept come in after it wakes), and one the wall clock was set back across is taken as too old.
+    private freshListingAhead(listing: ListingAhead, folder: NodeEntity, children: NodeEntity[] | null): NodeEntity[] | null {
+        const now = this.listingAheadNow();
+        const wallAge = now.wall - listing.askedAt.wall;
+        const monotonicAge = now.monotonic - listing.askedAt.monotonic;
+        if (
+            children === null ||
+            listing.node.uid !== folder.uid ||
+            listing.eventsAt !== this.driveEventsReceived ||
+            wallAge < 0 ||
+            Math.max(wallAge, monotonicAge) > LISTING_AHEAD_MAX_AGE_MS
+        ) {
+            return null;
+        }
+        return children;
     }
 
     // An item a sync pass couldn't sync (#18): marked as failed, logged, and left for the next pass to try again, while
