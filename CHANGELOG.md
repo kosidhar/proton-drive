@@ -15,6 +15,7 @@ pre-release.
 
 ### Added
 
+- The AppImage now sets up the file managers on each run, pointing at where it is: Dolphin's Proton Drive menu, and the Nemo and Nautilus extensions (status icons and right-click menu) when `nemo-python` or `nautilus-python` is installed. It leaves a package or `install.sh --user` install alone, never replaces a file it didn't write, and the menu and extensions disappear or go quiet if the AppImage is deleted. `<AppImage> --share` and `--tab` now open the app (#554).
 - KDE's Dolphin and Cinnamon's Nemo now have **Always keep on this device**, **Free up space** and **Hide from this computer** in the right-click menu, as GNOME Files does, and **Share…** too (Nemo also has **Copy Link**). Dolphin shows results as desktop notifications, from the new `--notify` option of `protondrive pin`, `free` and `hide`, which now take several paths (#553).
 
 ### Fixed

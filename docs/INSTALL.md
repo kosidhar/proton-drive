@@ -59,19 +59,33 @@ chmod +x kosidhar-protondrive-<version>-linux-x86_64.AppImage
 ./kosidhar-protondrive-<version>-linux-x86_64.AppImage
 ```
 
-The first time it runs, the AppImage registers the Proton Docs and Sheets file types and an open handler under
-`~/.local/share`, so the `.protondoc` and `.protonsheet` files open in your browser. If you move the AppImage, it
-updates them the next time it runs. To remove them:
+Each time it runs, the AppImage sets up, under `~/.local/share` and pointing at where the AppImage is now:
+- the Proton Docs and Sheets file types and an open handler, so the `.protondoc` and `.protonsheet` files open in
+  your browser;
+- the Proton Drive submenu of KDE's Dolphin (keep, free up space, hide, share, sync);
+- on Cinnamon, the Nemo extension (status icons and the same right-click menu), if `nemo-python` is installed;
+- on GNOME, the Files extension (status icons and right-click menu), if `nautilus-python` is installed.
+
+Files and Nemo only load extensions when they start, so after the first run quit them once (`nautilus -q`,
+`nemo -q`). The status icons need `nautilus-python` or `nemo-python` from your distribution; the AppImage can't
+bring them. If you move the AppImage, the next run points everything at the new place. If you delete it, the Dolphin
+menu disappears and the Files and Nemo extensions do nothing. If you install the `.deb`, `.rpm` or tarball as well,
+the AppImage removes its own copies the next time it runs, so nothing is shown twice. It never replaces a file it
+didn't write. To remove everything it sets up:
 
 ```bash
-rm ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop \
+rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop \
    ~/.local/share/mime/packages/io.github.kosidhar.ProtonDrive.xml \
-   ~/.local/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.{doc,sheet}.svg
+   ~/.local/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.{doc,sheet}.svg \
+   ~/.local/share/kio/servicemenus/protondrive.desktop \
+   ~/.local/share/nautilus-python/extensions/kosidhar_protondrive_nautilus.py \
+   ~/.local/share/nemo-python/extensions/proton_drive_nemo.py \
+   ~/.local/share/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg \
+   ~/.local/share/proton-drive-ubuntu/appimage
 update-mime-database ~/.local/share/mime
 ```
 
-The AppImage doesn't include the Files extension, so there are no status icons or right-click menu in Files. For
-online-only files it needs FUSE 3 (`fuse3`) installed on your system. Before deleting the AppImage, turn off **Start
+For online-only files the AppImage needs FUSE 3 (`fuse3`) installed on your system. Before deleting the AppImage, turn off **Start
 Proton Drive when I log in** in Settings, or delete `~/.config/autostart/kosidhar-protondrive.desktop`.
 
 ## Tarball (any distribution, installed for your user)
