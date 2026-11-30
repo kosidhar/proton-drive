@@ -746,8 +746,10 @@ export class ProtonDriveSyncEngine {
         });
     }
 
-    // Notes a symbolic link skipped inside the sync folder once per path, in the log and in Activity (#540).
+    // Notes a symbolic link skipped inside the sync folder once per path, in the log and in Activity (#540). What a sync
+    // before that recorded through the link is no longer acted on, first (see dropRecordsAtLink, #578).
     private noteSkippedSymlink(relPath: string): void {
+        const dropped = this.dropRecordsAtLink(relPath);
         if (this.skippedSymlinksTold.has(relPath)) {
             return;
         }
@@ -765,11 +767,115 @@ export class ProtonDriveSyncEngine {
         }
         this.skippedSymlinksTold.add(relPath);
         this.logger.warn(`Skipping symbolic link ${quotedName(relPath)}: symbolic links aren't synced and stay on this computer`);
+        const before = dropped > 0 ? '. What was synced through it before stays in Proton Drive as it is, no longer synced from here' : '';
         this.stateDb.logActivity({
             action: 'error',
             localRelPath: relPath,
-            details: `Not synced: ${quotedName(relPath)} is a symbolic link. Symbolic links aren't synced and stay on this computer`,
+            details: `Not synced: ${quotedName(relPath)} is a symbolic link. Symbolic links aren't synced and stay on this computer${before}`,
         });
+    }
+
+    // A symbolic link inside the local root at a recorded path, or above one (#578). A sync before #540 followed links,
+    // and recorded what it synced through one as for any other item. Nothing syncs through a link any more, so those
+    // records only mislead: the items read as synced, and once the link is removed or replaced, as the user deleting
+    // what was synced, which trashes the cloud copies. So they are dropped, the first time the link is seen, before
+    // anything acts on them. Only the records go: nothing on disk is touched (the link and what it leads to included),
+    // and nothing in Proton Drive. What Proton Drive has there is new to this computer from then on, as anything never
+    // synced here is: online only, or downloaded where it is kept here once the link is gone; never trashed for it.
+    // Said once per link (its records are gone after), in the log. Answers how many records went.
+    private dropRecordsAtLink(linkRel: string): number {
+        let count = 0;
+        try {
+            count = this.stateDb.countItemsUnder(linkRel);
+            if (count === 0 || !lstatSync(this.localPath(linkRel), { throwIfNoEntry: false })?.isSymbolicLink()) {
+                return 0;
+            }
+            this.stateDb.removeItemByPath(linkRel);
+        } catch (error: unknown) {
+            this.logger.warn(`Could not drop the records under symbolic link ${quotedName(linkRel)}: ${error}`);
+            return 0;
+        }
+        if (this.linkRecordsDropsTold < MAX_REMEMBERED_SKIPPED) {
+            this.linkRecordsDropsTold += 1;
+            this.logger.warn(
+                `Dropped the records of ${count} ${count === 1 ? 'item' : 'items'} at or under symbolic link ${quotedName(linkRel)}, synced through it before symbolic links were skipped: nothing on this computer or in Proton Drive was changed, and what Proton Drive has there stays as it is`,
+            );
+        } else if (this.linkRecordsDropsTold === MAX_REMEMBERED_SKIPPED) {
+            this.linkRecordsDropsTold += 1;
+            this.logger.warn(
+                'Dropped the records under more symbolic links, synced through them before symbolic links were skipped: nothing on this computer or in Proton Drive was changed',
+            );
+        }
+        return count;
+    }
+
+    // Each symbolic link inside the local root at a recorded path or above one, found from the records, has its records
+    // dropped (see dropRecordsAtLink, #578), and is noted as skipped. At each start, before anything reads the records:
+    // a link removed or replaced while the daemon was stopped is found no more, and the watcher's first report of it, or
+    // the first pass, would take what was behind it for deleted. Also before the first pass of an engine that wasn't
+    // started (the CLI's). Each folder on the records' paths is listed once, by the types its listing gives (no look at
+    // each file: a start with many records stays quick); one that can't be listed (missing, not a folder) holds no link.
+    private dropRecordsAtLinks(): void {
+        this.linksLookedAt = true;
+        const root = this.localRoot();
+        const linksIn = new Map<string, Set<string> | null>(); // the names of the links in each folder listed
+        const linkNamesIn = (folderRel: string): Set<string> | null => {
+            let names = linksIn.get(folderRel);
+            if (names === undefined) {
+                names = null;
+                try {
+                    const folder = localPathIn(root, folderRel);
+                    names = new Set();
+                    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+                        const typeKnown =
+                            entry.isFile() ||
+                            entry.isDirectory() ||
+                            entry.isSymbolicLink() ||
+                            entry.isFIFO() ||
+                            entry.isSocket() ||
+                            entry.isBlockDevice() ||
+                            entry.isCharacterDevice();
+                        // A disk whose listing gives no type: the entry is looked at on its own
+                        const isLink = typeKnown
+                            ? entry.isSymbolicLink()
+                            : lstatSync(path.join(folder, entry.name), { throwIfNoEntry: false })?.isSymbolicLink() === true;
+                        if (isLink) {
+                            names.add(entry.name);
+                        }
+                    }
+                } catch {
+                    names = null; // Missing, not a folder, or can't be read: nothing below it is looked at
+                }
+                linksIn.set(folderRel, names);
+            }
+            return names;
+        };
+        const links = new Set<string>();
+        let paths: string[];
+        try {
+            paths = this.stateDb.getAllItemPaths();
+        } catch (error: unknown) {
+            this.logger.warn(`Could not look for symbolic links at the records' paths: ${error}`);
+            return;
+        }
+        for (const relPath of paths) {
+            let folder = '';
+            for (const name of relPath.split('/')) {
+                const names = linkNamesIn(folder);
+                if (names === null) {
+                    break;
+                }
+                const rel = folder ? `${folder}/${name}` : name;
+                if (names.has(name)) {
+                    links.add(rel);
+                    break;
+                }
+                folder = rel;
+            }
+        }
+        for (const link of links) {
+            this.noteSkippedSymlink(link);
+        }
     }
 
     private symlinkIn(relPath: string): string | null {
@@ -938,6 +1044,7 @@ export class ProtonDriveSyncEngine {
     private async startNow(options: { backgroundInitialReconcile?: boolean }): Promise<void> {
         this.resumeIfPauseEnded();
         this.dropUnsafePaths(); // Before anything reads the records: whether the files are there, say (#536)
+        this.dropRecordsAtLinks(); // Before the watcher starts, and before any pass (#578)
         const settings = this.stateDb.getSettings();
         // Made only on a fresh install (no records): a missing folder with records is the files missing (see filesGone)
         if (!this.filesGone(true)) {
@@ -1627,6 +1734,9 @@ export class ProtonDriveSyncEngine {
             return;
         }
         this.dropUnsafePaths(); // Before the pass reads the records (#536)
+        if (!this.linksLookedAt) {
+            this.dropRecordsAtLinks(); // An engine that wasn't started (the CLI's) looks before its first pass (#578)
+        }
         if (this.filesGone(true)) {
             return; // Looked at again at the next pass
         }
@@ -3011,6 +3121,12 @@ export class ProtonDriveSyncEngine {
     // that replaced the one synced here. Those stay in the cloud: only the items that had local copies are trashed, and
     // the folder is left online-only.
     private async trashForDeletedLocal(relPath: string, remoteNode: NodeEntity): Promise<void> {
+        const symlinkRel = this.symlinkIn(relPath);
+        if (symlinkRel !== null) {
+            // Nothing at or under a link is synced, so nothing there is ever taken for deleted: its records go (#578)
+            this.noteSkippedSymlink(symlinkRel);
+            return;
+        }
         if (this.isResolvingWithin(relPath)) {
             // A conflict of it, or of something in it, is being resolved (by hand or by the setting, #140, #143): that
             // decides, and the next look after it sees the delete
@@ -4267,7 +4383,9 @@ export class ProtonDriveSyncEngine {
                     return false;
                 }
             }
-            if (findSymlinkInPath(root, toRel) !== null || findSymlinkInPath(root, fromRel) !== null) {
+            const symlinkRel = findSymlinkInPath(root, fromRel) ?? findSymlinkInPath(root, toRel);
+            if (symlinkRel !== null) {
+                this.noteSkippedSymlink(symlinkRel); // A record at or under a link goes (#578): nothing follows it
                 return false;
             }
             const fromPath = localPathIn(root, fromRel);
@@ -5193,6 +5311,10 @@ export class ProtonDriveSyncEngine {
     private unsafeNamesOverflowReported = false;
     private readonly skippedSymlinksTold = new Set<string>();
     private skippedSymlinksOverflowReported = false;
+    // How many links' records were dropped and said in the log (see dropRecordsAtLink)
+    private linkRecordsDropsTold = 0;
+    // Whether the records' paths were looked at for links since this engine was made (see dropRecordsAtLinks)
+    private linksLookedAt = false;
     private passSkippedNames: SkippedNamesBatch | null = null;
     private skippedNamesDepth = 0;
 
