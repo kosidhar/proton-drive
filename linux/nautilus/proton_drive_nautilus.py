@@ -55,6 +55,68 @@ NOT_RUNNING = "Proton Drive isn't running"
 UNKNOWN = object()  # a state not fetched yet (None is "no emblem": a local item matching an ignore pattern)
 
 
+# The AppImage has no files on the host to run, and Files doesn't have $APPIMAGE. So each run of it writes its
+# path in the app's data folder (#554), and these find it. Nothing here changes a package install.
+def _data_home():
+    xdg = os.environ.get("XDG_DATA_HOME", "")
+    return xdg if os.path.isabs(xdg) else os.path.expanduser("~/.local/share")
+
+
+def _appimage_record():
+    return os.path.join(_data_home(), "proton-drive-ubuntu", "appimage")
+
+
+def recorded_appimage():
+    """The AppImage the last of its runs recorded, or None if there is none or it is gone."""
+    try:
+        with open(_appimage_record(), encoding="utf-8", errors="strict") as f:
+            path = f.readline().rstrip("\n")
+    except (OSError, ValueError):
+        return None
+    if os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK):
+        return path
+    return None
+
+
+def _installed_elsewhere():
+    """Whether a package or `install.sh --user` has put `protondrive` on this computer."""
+    for exe in (os.path.expanduser("~/.local/bin/protondrive"), "/usr/bin/protondrive", "/usr/local/bin/protondrive"):
+        if os.access(exe, os.X_OK):
+            return True
+    return False
+
+
+_GONE_CACHE_SECONDS = 5.0
+_gone_cache = (float("-inf"), False)
+
+
+def appimage_gone(now=time.monotonic):
+    """True when the only install was an AppImage, which is now deleted or moved: then this extension does nothing.
+    The answer is kept for a few seconds: it is asked for every file shown."""
+    global _gone_cache
+    at = now()
+    if at - _gone_cache[0] < _GONE_CACHE_SECONDS:
+        return _gone_cache[1]
+    gone = os.path.exists(_appimage_record()) and recorded_appimage() is None and not _installed_elsewhere()
+    _gone_cache = (at, gone)
+    return gone
+
+
+def extension_inactive(files):
+    """Whether the extension has nothing to do: it never started, or the AppImage it was written for has gone."""
+    return files is None or appimage_gone()
+
+
+def launch_candidates(exe, places=True):
+    """The commands to try for an app program: where a package puts it (just PATH, unless places is False), then the
+    recorded AppImage."""
+    candidates = [[os.path.expanduser(f"~/.local/bin/{exe}")], [f"/usr/bin/{exe}"], [exe]] if places else [[exe]]
+    appimage = recorded_appimage()
+    if appimage is not None:
+        candidates.append([appimage])
+    return candidates
+
+
 class ControlError(Exception):
     """A control socket request that failed; the message is for the user."""
 
@@ -614,9 +676,9 @@ class ProtonDriveFiles:
             self.notify("Couldn't open Share", problem)
             return
         found_but_failed = False
-        for exe in (os.path.expanduser("~/.local/bin/protondrive-gui"), "/usr/bin/protondrive-gui", "protondrive-gui"):
+        for command in launch_candidates("protondrive-gui"):
             try:
-                _spawn_detached([exe, "--share", path])
+                _spawn_detached(command + ["--share", path])
                 return
             except (FileNotFoundError, NotADirectoryError):
                 continue
@@ -908,6 +970,9 @@ class ProtonDriveNautilusExtension(
 ):
     def __init__(self):
         super().__init__()
+        self.files = None
+        if appimage_gone():  # the AppImage that put this here is deleted: no emblems, no menu, nothing running
+            return
         global _pump
         if _pump is None:
             _pump = GilPump(GLib.timeout_add)
@@ -927,6 +992,8 @@ class ProtonDriveNautilusExtension(
         ).start()
 
     def update_file_info_full(self, provider, handle, closure, file):
+        if extension_inactive(self.files):
+            return Nautilus.OperationResult.COMPLETE
         # Always done at once: an answer given later can't be matched to its request (#131, see ProtonDriveFiles)
         self.files.file_info(file)
         return Nautilus.OperationResult.COMPLETE
@@ -936,7 +1003,7 @@ class ProtonDriveNautilusExtension(
 
     def get_file_items(self, *args):
         files = args[-1] if args else []
-        if not files:
+        if not files or extension_inactive(self.files):
             return []
         paths = [f.get_location().get_path() if f.get_uri_scheme() == "file" else None for f in files]
         kind = self.files.selection(paths)
