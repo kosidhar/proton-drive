@@ -40,7 +40,7 @@ Follow `RELEASING.md` step by step. In short:
 - bump with `bun run set-version X.Y.Z` and move `CHANGELOG.md`'s Unreleased section to the new version, in a PR (`main` is protected), then tag `vX.Y.Z`;
 - build with `packaging/linux/package.sh`, never with `--native` or `--allow-newer-glibc`;
 - check with `packaging/linux/verify-release.sh`, which must pass;
-- publish a GitHub pre-release with that version's files only, its notes taken from the changelog.
+- publish a full GitHub release marked Latest, with that version's files only, its notes taken from the changelog.
 
 ## Install on the owner's laptop
 
