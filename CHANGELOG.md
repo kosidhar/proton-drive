@@ -27,6 +27,7 @@ pre-release.
 - Releases now attach the matching Arch `PKGBUILD` alongside the tarball, and the `PKGBUILD` lists only `x86_64` (#535).
 - Activity entries for **Shared with me** items now record the item's name and kind directly so shared folders, Docs, and Sheets show the right icon (#493).
 - Standalone CLI `sync` and `conflicts resolve` commands now log sync engine decisions and activity entries under `[sync]` in `proton-drive.log`, matching the daemon (#188).
+- GNOME Files (Nautilus) now names the refused action (keep, free up space, or hide) in refusal notifications instead of always saying "Can't hide", and escapes markup and leading dashes passed to `notify-send` (#594).
 
 ### Changed
 
