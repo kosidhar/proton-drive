@@ -977,11 +977,25 @@ class AppImageTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.data})
         env.start()
         self.addCleanup(env.stop)
+        self.reset_cache()
+        self.addCleanup(self.reset_cache)
         self.image = os.path.join(self.dir, "My Apps", 'proton "q".AppImage')
         os.makedirs(os.path.dirname(self.image))
         with open(self.image, "w") as f:
             f.write("x")
         os.chmod(self.image, 0o755)
+
+    @staticmethod
+    def reset_cache():
+        ext._gone_cache = (float("-inf"), False)
+
+    def test_the_answer_is_kept_for_a_few_seconds_then_asked_again(self):
+        self.installed(False)
+        self.record_it(os.path.join(self.dir, "deleted.AppImage"))
+        self.assertTrue(ext.appimage_gone(now=lambda: 100.0))
+        os.unlink(self.record)
+        self.assertTrue(ext.appimage_gone(now=lambda: 103.0))  # kept: no file system look
+        self.assertFalse(ext.appimage_gone(now=lambda: 106.0))  # asked again
 
     def record_it(self, path=None):
         with open(self.record, "w") as f:

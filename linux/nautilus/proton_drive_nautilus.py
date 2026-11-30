@@ -86,13 +86,20 @@ def _installed_elsewhere():
     return False
 
 
-def appimage_gone():
-    """True when the only install was an AppImage, which is now deleted or moved: then this extension does nothing."""
-    return (
-        os.path.exists(_appimage_record())
-        and recorded_appimage() is None
-        and not _installed_elsewhere()
-    )
+_GONE_CACHE_SECONDS = 5.0
+_gone_cache = (float("-inf"), False)
+
+
+def appimage_gone(now=time.monotonic):
+    """True when the only install was an AppImage, which is now deleted or moved: then this extension does nothing.
+    The answer is kept for a few seconds: it is asked for every file shown."""
+    global _gone_cache
+    at = now()
+    if at - _gone_cache[0] < _GONE_CACHE_SECONDS:
+        return _gone_cache[1]
+    gone = os.path.exists(_appimage_record()) and recorded_appimage() is None and not _installed_elsewhere()
+    _gone_cache = (at, gone)
+    return gone
 
 
 def extension_inactive(files):

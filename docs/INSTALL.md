@@ -69,9 +69,15 @@ Each time it runs, the AppImage sets up, under `~/.local/share` and pointing at 
 Files and Nemo only load extensions when they start, so after the first run quit them once (`nautilus -q`,
 `nemo -q`). The status icons need `nautilus-python` or `nemo-python` from your distribution; the AppImage can't
 bring them. If you move the AppImage, the next run points everything at the new place. If you delete it, the Dolphin
-menu disappears and the Files and Nemo extensions do nothing. If you install the `.deb`, `.rpm` or tarball as well,
-the AppImage removes its own copies the next time it runs, so nothing is shown twice. It never replaces a file it
-didn't write. To remove everything it sets up:
+menu disappears and the Files and Nemo extensions do nothing.
+
+The AppImage and `./install.sh --user` write the same files under `~/.local/share`. With the tarball's
+`~/.local/bin/protondrive` present, the AppImage leaves those files alone, so the `--user` install wins. With a
+`.deb` or `.rpm` installed (`/usr/bin/protondrive`), the AppImage removes its own copies the next time it runs, but
+only files that are still identical to the ones inside it, so nothing is shown twice. It never replaces a file it
+didn't write.
+
+To remove everything it sets up:
 
 ```bash
 rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop \
@@ -85,8 +91,9 @@ rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop
 update-mime-database ~/.local/share/mime
 ```
 
-For online-only files the AppImage needs FUSE 3 (`fuse3`) installed on your system. Before deleting the AppImage, turn off **Start
-Proton Drive when I log in** in Settings, or delete `~/.config/autostart/kosidhar-protondrive.desktop`.
+For online-only files the AppImage needs FUSE 3 (`fuse3`) installed on your system.
+Before deleting the AppImage, turn off
+**Start Proton Drive when I log in** in Settings, or delete `~/.config/autostart/kosidhar-protondrive.desktop`.
 
 ## Tarball (any distribution, installed for your user)
 
