@@ -150,6 +150,14 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                     expect(shared.children['note.txt']).toBeNull();
                     expect(shared.children['keep.txt']).toEqual({ availability: pinned ? 'pinned' : 'downloaded', transfer: null });
                     expect(d.engine.itemStates('Shared/Sub')).toBeNull();
+                    // CLI `status <path>` agrees: a link (and anything under it) is reported as not synced (#590)
+                    expect(await d.engine.availabilityOf('Shared/Sub')).toBe('not synced');
+                    expect(await d.engine.availabilityOf('Shared/Sub/a.txt')).toBe('not synced');
+                    expect(await d.engine.availabilityOf('Shared/note.txt')).toBe('not synced');
+                    expect(await d.engine.availabilityOf('Shared/keep.txt')).toBe(pinned ? 'pinned' : 'downloaded');
+                    await symlink(d.noteTarget, d.local('Shared/local-only-link.txt'));
+                    expect(await d.engine.availabilityOf('Shared/local-only-link.txt')).toBe('not synced');
+                    await rm(d.local('Shared/local-only-link.txt'));
                     // Said once per link, in the log and in Activity
                     for (const link of ['Shared/Sub', 'Shared/note.txt']) {
                         const said = d.warnings.filter((w) => w.includes(`"${link}"`) && w.includes('records'));

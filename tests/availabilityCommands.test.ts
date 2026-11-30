@@ -87,6 +87,7 @@ async function fakeDaemon(result: AvailabilityResult | Error) {
         },
         async availabilityOf(relPath: string) {
             if (relPath === 'typo.txt') throw new Error(`Not in Proton Drive: ${relPath}`);
+            if (relPath === 'Docs/link' || relPath.startsWith('Docs/link/')) return 'not synced' as const;
             return 'pinned' as const;
         },
     };
@@ -136,6 +137,15 @@ describe('runAvailabilityCommand', () => {
         const { out } = capture();
         expect(await runAvailabilityCommand('status', 'Docs', SYNC, socketPath)).toBe(0);
         expect(out.join('\n')).toContain('pinned');
+    });
+
+    test('status reports a symlink (and paths under it) as not synced (#590)', async () => {
+        const { socketPath } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        for (const p of ['Docs/link', 'Docs/link/a.txt']) {
+            const { out } = capture();
+            expect(await runAvailabilityCommand('status', p, SYNC, socketPath)).toBe(0);
+            expect(out.join('\n')).toContain(`${p}: not synced`);
+        }
     });
 
     test('status of a path that is not in Proton Drive says so and exits 1', async () => {
