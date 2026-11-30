@@ -51,6 +51,17 @@ describe('SyncStateDatabase paths', () => {
         expect(paths()).toEqual([...kept].sort());
     });
 
+    test('getChildItems is the records of a folder itself, sorted: not the folder, nothing deeper, nothing named alike', () => {
+        for (const p of ['Photos', 'Photos/a.jpg', 'Photos/2025', 'Photos/2025/d.jpg', 'Photos0/x.jpg', 'Photos.txt', 'Photosynth/c', 'top.txt']) {
+            stateDb.upsertItem(record(p));
+        }
+        const childPaths = (folder: string) => stateDb.getChildItems(folder).map((i) => i.localRelPath);
+        expect(childPaths('Photos')).toEqual(['Photos/2025', 'Photos/a.jpg']);
+        expect(childPaths('Photos/2025')).toEqual(['Photos/2025/d.jpg']);
+        expect(childPaths('')).toEqual(['Photos', 'Photos.txt', 'top.txt']);
+        expect(childPaths('Nowhere')).toEqual([]);
+    });
+
     test('hasItemsUnder matches the same way', () => {
         stateDb.upsertItem(record('photos/b.jpg'));
         stateDb.upsertItem(record('my-docs/y'));

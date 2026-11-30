@@ -66,19 +66,49 @@ pub(crate) fn shows_cloud(kind: ActivityKind) -> bool {
 }
 
 /// Whether an entry is about something shared with the account (#487): its item isn't in the sync folder, so it has no
-/// path. Its row names the item from its details, and offers no Show in Files (which would show the sync folder) or
-/// Open (a name is no path: it could open a file of My files that only has the same name).
+/// path. Its row reads the structured `item_name` (falling back to details for legacy rows, #493), and offers no Show
+/// in Files (which would show the sync folder) or Open (a name is no path: it could open a file of My files that only
+/// has the same name).
 pub(crate) fn is_shared_with_me(action: &str, rel_path: &str) -> bool {
     action == "share" && rel_path.is_empty()
 }
 
-/// What the File column says of an entry: its path; for one about something shared with the account, the item's name
-/// as its details give it, or the details whole when they are worded otherwise.
-pub(crate) fn file_column<'a>(action: &str, rel_path: &'a str, details: &'a str) -> &'a str {
+/// The icon shown beside an Activity entry's name: from the daemon's structured `itemKind` when present (#493),
+/// else the legacy heuristic (`mkdir` or taken-away path without a dot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryIcon {
+    Folder,
+    File,
+    Doc,
+    Sheet,
+}
+
+pub(crate) fn entry_icon(action: &str, rel_path: &str, item_kind: Option<&str>, taken_away: bool) -> EntryIcon {
+    match item_kind {
+        Some("folder") => EntryIcon::Folder,
+        Some("doc") => EntryIcon::Doc,
+        Some("sheet") => EntryIcon::Sheet,
+        Some(_) => EntryIcon::File,
+        None if action == "mkdir" || (taken_away && !rel_path.contains('.')) => EntryIcon::Folder,
+        None => EntryIcon::File,
+    }
+}
+
+/// What the File column says of an entry: its path; for one about something shared with the account, its structured
+/// `item_name` when the daemon gave one (#493), else the item's name parsed from legacy details, or the details whole.
+pub(crate) fn file_column<'a>(
+    action: &str,
+    rel_path: &'a str,
+    item_name: Option<&'a str>,
+    details: &'a str,
+) -> &'a str {
     if !is_shared_with_me(action, rel_path) {
         return rel_path;
     }
-    // As the daemon words them (src/daemon/sharedWithMe.ts)
+    if let Some(name) = item_name.filter(|n| !n.is_empty()) {
+        return name;
+    }
+    // Legacy rows written before #493 had no itemName column: fall back to the daemon's sentence
     let name = details
         .strip_prefix("Accepted an invitation to ")
         .or_else(|| details.strip_prefix("Declined an invitation to "))
@@ -117,11 +147,11 @@ pub(crate) fn in_filter(kind: ActivityKind, filter: ActivityFilter) -> bool {
 /// Where an entry's item is in the sync folder: "/" or "" is the folder itself. None without a sync folder, or for a
 /// path that would leave it.
 pub(crate) fn local_path(sync_dir: &str, rel_path: &str) -> Option<PathBuf> {
-    if sync_dir.trim().is_empty() {
+    if sync_dir.trim().is_empty() || sync_dir.contains('\0') || rel_path.contains('\0') {
         return None;
     }
     let rel = rel_path.trim_matches('/');
-    if rel.split('/').any(|part| part == "..") {
+    if rel.split('/').any(|part| part == ".." || part == ".") {
         return None;
     }
     let root = Path::new(sync_dir);
@@ -129,19 +159,33 @@ pub(crate) fn local_path(sync_dir: &str, rel_path: &str) -> Option<PathBuf> {
 }
 
 /// What Show in Files shows for an item: the item itself while it is there, else the nearest folder above it that is
-/// (an item since deleted or moved is shown quietly by where it was), never above the sync folder. None when not even
-/// the sync folder is there.
+/// (an item since deleted or moved is shown quietly by where it was), never above the sync folder. Refuses any path
+/// that traverses a symlink escaping the sync folder, or a broken/looping symlink (#556). None when not even the sync
+/// folder is there.
 pub(crate) fn show_target(sync_dir: &str, rel_path: &str) -> Option<PathBuf> {
+    let target = local_path(sync_dir, rel_path)?;
     let root = PathBuf::from(sync_dir);
-    let mut at = local_path(sync_dir, rel_path)?;
-    loop {
-        if at.symlink_metadata().is_ok() {
-            return Some(at);
+    let real_root = root.canonicalize().ok()?;
+    let rel = target.strip_prefix(&root).ok()?;
+    let mut cur = root.clone();
+    let mut last_existing = root;
+    for comp in rel.components() {
+        cur.push(comp);
+        let Ok(meta) = cur.symlink_metadata() else {
+            break;
+        };
+        if meta.file_type().is_symlink() {
+            let real = cur.canonicalize().ok()?;
+            if !real.starts_with(&real_root) {
+                return None;
+            }
         }
-        if at == root || !at.pop() || !at.starts_with(&root) {
-            return None;
+        last_existing = cur.clone();
+        if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            break;
         }
     }
+    Some(last_existing)
 }
 
 /// What Open opens: the item, when it is a file there now (opening an online-only one in the virtual drive downloads
@@ -248,8 +292,78 @@ mod tests {
         assert_eq!(show_target(root, "Docs/a.txt"), None, "not even the sync folder is there");
     }
 
+    // #556: Activity's Show in Files must refuse paths that traverse a symlink escaping sync_dir (including broken/looping symlinks)
     #[test]
-    fn a_shared_with_me_entry_names_its_item_from_its_details() {
+    fn show_target_refuses_symlinks_escaping_sync_dir_and_broken_or_looping_links() {
+        let base = std::env::temp_dir().join(format!("pd-activity-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_sync = base.join("ProtonDrive");
+        let sibling_sync = base.join("ProtonDrive2");
+        let link_sync = base.join("LinkDrive");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(real_sync.join("Docs")).unwrap();
+        std::fs::create_dir_all(&sibling_sync).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real_sync.join("Docs/ok.txt"), "ok").unwrap();
+        std::fs::write(sibling_sync.join("sibling.txt"), "s").unwrap();
+        std::fs::write(outside.join("secret.sh"), "x").unwrap();
+
+        std::os::unix::fs::symlink(&real_sync, &link_sync).unwrap();
+        std::os::unix::fs::symlink(&outside, real_sync.join("Elsewhere")).unwrap();
+        std::os::unix::fs::symlink(&sibling_sync, real_sync.join("Sibling")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.sh"), real_sync.join("Docs/link.sh")).unwrap();
+        std::os::unix::fs::symlink(base.join("missing-target"), real_sync.join("Broken")).unwrap();
+        std::os::unix::fs::symlink(real_sync.join("LoopA"), real_sync.join("LoopB")).unwrap();
+        std::os::unix::fs::symlink(real_sync.join("LoopB"), real_sync.join("LoopA")).unwrap();
+        std::os::unix::fs::symlink(real_sync.join("Docs/ok.txt"), real_sync.join("Docs/internal-link.txt")).unwrap();
+        std::os::unix::fs::symlink(real_sync.join("Docs"), real_sync.join("DocsLink")).unwrap();
+
+        let root = real_sync.to_str().unwrap();
+        let link_root = link_sync.to_str().unwrap();
+        // Escaping directory symlink (itself, existing child, nonexistent child, sibling prefix, and via symlinked root)
+        assert_eq!(show_target(root, "Elsewhere"), None);
+        assert_eq!(show_target(root, "Elsewhere/secret.sh"), None);
+        assert_eq!(show_target(root, "Elsewhere/missing/file.txt"), None);
+        assert_eq!(show_target(root, "Sibling/sibling.txt"), None);
+        assert_eq!(show_target(link_root, "Elsewhere/secret.sh"), None);
+        // Escaping file symlink (direct and through an in-root directory symlink)
+        assert_eq!(show_target(root, "Docs/link.sh"), None);
+        assert_eq!(show_target(root, "DocsLink/link.sh"), None);
+        // Broken and looping symlinks
+        assert_eq!(show_target(root, "Broken"), None);
+        assert_eq!(show_target(root, "Broken/child.txt"), None);
+        assert_eq!(show_target(root, "LoopA"), None);
+        assert_eq!(show_target(root, "LoopA/child.txt"), None);
+        // NUL or `.` segments refused
+        assert_eq!(show_target(root, "Docs/bad\0name"), None);
+        assert_eq!(show_target("/tmp/\0pd", "Docs/ok.txt"), None);
+        assert_eq!(show_target(root, "."), None);
+        assert_eq!(show_target(root, "Docs/./ok.txt"), None);
+        assert_eq!(show_target(root, "Docs/."), None);
+        // Symlinked sync root, in-root symlinks, non-dir intermediate file, and trailing slashes remain allowed
+        assert_eq!(show_target(link_root, "Docs/ok.txt"), Some(link_sync.join("Docs/ok.txt")));
+        assert_eq!(show_target(root, "Docs/internal-link.txt"), Some(real_sync.join("Docs/internal-link.txt")));
+        assert_eq!(show_target(root, "DocsLink/ok.txt"), Some(real_sync.join("DocsLink/ok.txt")));
+        assert_eq!(show_target(root, "Docs/ok.txt/child"), Some(real_sync.join("Docs/ok.txt")));
+        assert_eq!(show_target(&format!("{root}/"), "Docs/"), Some(real_sync.join("Docs")));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_shared_with_me_entry_reads_structured_name_and_kind_and_falls_back_for_legacy_rows() {
+        // Structured item_name wins regardless of details wording (#493)
+        for (item_name, item_kind, details, expected_icon) in [
+            ("Trip photos", "folder", "Accepted an invitation to Trip photos", EntryIcon::Folder),
+            ("Budget.xlsx", "sheet", "Declined an invitation to Budget.xlsx", EntryIcon::Sheet),
+            ("Design review", "folder", "Custom future sentence", EntryIcon::Folder),
+            ("Roadmap", "doc", "Accepted an invitation to Roadmap", EntryIcon::Doc),
+            ("report.pdf", "file", "Downloaded report.pdf to Downloads", EntryIcon::File),
+        ] {
+            assert_eq!(file_column("share", "", Some(item_name), details), item_name, "{details}");
+            assert_eq!(entry_icon("share", "", Some(item_kind), false), expected_icon, "{item_kind}");
+        }
+        // Legacy rows without item_name still fall back to sentence parsing
         for (details, name) in [
             ("Accepted an invitation to Trip photos", "Trip photos"),
             ("Declined an invitation to Budget.xlsx", "Budget.xlsx"),
@@ -260,11 +374,14 @@ mod tests {
             ("Something else happened", "Something else happened"),
             ("Left ", "Left "),
         ] {
-            assert_eq!(file_column("share", "", details), name, "{details}");
+            assert_eq!(file_column("share", "", None, details), name, "{details}");
         }
-        // An item shared from My files has its path; other entries are as they were
-        assert_eq!(file_column("share", "Docs/a.txt", "Shared with a link"), "Docs/a.txt");
-        assert_eq!(file_column("upload", "", "Uploaded"), "");
+        // An item shared from My files keeps its path; other entries keep legacy icon heuristics
+        assert_eq!(file_column("share", "Docs/a.txt", Some("Ignored"), "Shared with a link"), "Docs/a.txt");
+        assert_eq!(file_column("upload", "", Some("Ignored"), "Uploaded"), "");
+        assert_eq!(entry_icon("mkdir", "Docs", None, false), EntryIcon::Folder);
+        assert_eq!(entry_icon("upload", "Docs/a.txt", None, false), EntryIcon::File);
+        assert_eq!(entry_icon("free-up", "Photos", None, true), EntryIcon::Folder);
         assert!(is_shared_with_me("share", ""));
         assert!(!is_shared_with_me("share", "Docs/a.txt") && !is_shared_with_me("upload", ""));
     }

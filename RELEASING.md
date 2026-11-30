@@ -52,17 +52,19 @@ The repo's general rules in `CLAUDE.md` apply too.
    ```
    - It installs the `.deb` with `apt` in clean Ubuntu 22.04 and Debian 12 containers, and the `.rpm` with `dnf` in
      Fedora next to the packages that own the shared icon and MIME folders (checking it owns only its own folders),
-     and starts the daemon, the app and the drive helper.
-   - It must end with `is ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
+     starts the daemon, the app and the drive helper, and checks that the Arch `PKGBUILD` matches this version, lists
+     only `x86_64`, and points to the release tarball.
+   - It must end with `are ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
 6. **Checksums,** for this version's files only: `dist/release/` also keeps older builds.
    ```bash
-   cd dist/release && sha256sum kosidhar-protondrive-X.Y.Z-* > SHA256SUMS
+   cd dist/release && sha256sum kosidhar-protondrive-X.Y.Z-* PKGBUILD > SHA256SUMS
    ```
 7. **Publish** as a GitHub pre-release while the version is `0.x`.
    ```bash
    gh release create vX.Y.Z --prerelease --title "vX.Y.Z (pre-release)" --notes-file notes.md \
      kosidhar-protondrive-X.Y.Z-linux-amd64.deb kosidhar-protondrive-X.Y.Z-linux-x86_64.rpm \
-     kosidhar-protondrive-X.Y.Z-linux-x86_64.AppImage kosidhar-protondrive-X.Y.Z-linux-x86_64.tar.gz SHA256SUMS
+     kosidhar-protondrive-X.Y.Z-linux-x86_64.AppImage kosidhar-protondrive-X.Y.Z-linux-x86_64.tar.gz \
+     PKGBUILD SHA256SUMS
    ```
    The release notes:
    - start with the notice: *Not made by or affiliated with Proton AG. Proton Drive is a trademark of Proton AG. This

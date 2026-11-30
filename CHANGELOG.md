@@ -10,10 +10,22 @@ pre-release.
 
 - Conflict records left with an unsafe path from earlier versions are now cleaned up on start and each sync pass, and **Show in Files** on a conflict refuses any path outside the sync folder (#543).
 - Symbolic links inside the sync folder are no longer followed: they are skipped rather than uploaded, downloads never write through a linked folder, and skipped links are noted in the log and Activity (#540).
+- **Show in Files** in Activity and Shared now refuses symbolic links that lead outside the sync folder, as well as broken or looping links (#556).
+- Items skipped because their Proton Drive name can't exist on Linux are now summarised per pass instead of writing one activity log entry per item (#542).
 
 ### Fixed
 
+- A folder or file synced through a symbolic link before links were skipped (#540) no longer shows as synced, and removing the link or replacing it with a real folder no longer moves its copy in Proton Drive to the trash: the first time the app sees such a link, it forgets what it synced through it, without changing anything on this computer or in Proton Drive (#578).
+- A symbolic link no longer shows a status icon in Files or Nemo, in either layout: in a folder kept on this computer it showed the **Always keep** icon of what Proton Drive has at its name, though links aren't synced (#586).
+- A sync pass no longer reads every record for each folder it goes into: unhiding or syncing a folder with thousands of folders in it no longer slows down as it goes, nor makes the daemon too busy to answer the app (#568).
 - Cinnamon's Nemo extension now asks the daemon for each file's real sync state and configured sync folder (and follows live updates) instead of marking every file under `~/ProtonDrive` as synchronized (#530).
+- Releases now attach the matching Arch `PKGBUILD` alongside the tarball, and the `PKGBUILD` lists only `x86_64` (#535).
+- Activity entries for **Shared with me** items now record the item's name and kind directly so shared folders, Docs, and Sheets show the right icon (#493).
+- Standalone CLI `sync` and `conflicts resolve` commands now log sync engine decisions and activity entries under `[sync]` in `proton-drive.log`, matching the daemon (#188).
+
+### Changed
+
+- A sync pass downloads up to 6 new files of a folder at once instead of one after another: a first sync, a kept folder or a folder of many small files comes down several times faster. Anything else (edits, moves, deletes, conflicts) is still taken one at a time, in its order (#560).
 
 ### Changed
 

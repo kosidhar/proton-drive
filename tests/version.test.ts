@@ -65,6 +65,27 @@ describe('one version for the whole app', () => {
         expect(read(ROOT, 'RELEASING.md')).toMatch(/bun run set-version X\.Y\.Z/);
         expect(read(ROOT, 'CONTRIBUTING.md')).toContain('(RELEASING.md)');
     });
+
+    test('Arch PKGBUILD lists only x86_64 and is staged, verified, attached to releases, and documented (#535)', () => {
+        const pkgbuild = read(ROOT, 'packaging/linux/arch/PKGBUILD');
+        expect(pkgbuild).toMatch(/^arch=\('x86_64'\)$/m);
+        expect(pkgbuild).not.toContain('aarch64');
+
+        const pkgSh = read(ROOT, 'packaging/linux/package.sh');
+        expect(pkgSh).toContain('$DIST/PKGBUILD');
+
+        const verifySh = read(ROOT, 'packaging/linux/verify-release.sh');
+        expect(verifySh).toContain('PKGBUILD');
+        expect(verifySh).toContain('aarch64');
+
+        const releasing = read(ROOT, 'RELEASING.md');
+        expect(releasing).toMatch(/sha256sum[^\n]*PKGBUILD/);
+        expect(releasing).toMatch(/gh release create[\s\S]*?PKGBUILD/);
+
+        const install = read(ROOT, 'docs/INSTALL.md');
+        expect(install).not.toContain('/raw/v<version>/packaging/linux/arch/PKGBUILD');
+        expect(install).toContain('PKGBUILD');
+    });
 });
 
 describe('set-version', () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, renameSync, type Stats, statSync, utimesSync } from 'node:fs';
+import { type Dirent, lstatSync, readdirSync, renameSync, type Stats, statSync, utimesSync } from 'node:fs';
 import { lstat, mkdir, readdir, rm, rmdir, statfs, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -114,6 +114,10 @@ const LOCAL_CHANGE_CONCURRENCY = 6;
 // the subfolders before them: each costs round trips, and a tree of many small folders (a show's episodes, a game) otherwise
 // waits on one after another. Fetching is all it does: each listing is recorded and acted on when the pass reaches its folder.
 const LISTING_PREFETCH_CONCURRENCY = 16;
+// How many new files a sync pass downloads at once in one folder: a file Proton Drive has that this computer has neither
+// a copy nor a record of. Each costs round trips before its first byte, so one at a time leaves the connection idle on
+// folders of many small files (a game, a first sync). Everything else in a folder stays one at a time, in its order.
+const NEW_DOWNLOAD_CONCURRENCY = 6;
 const SETTLE_MAX_QUIET_MS = 16_000;
 // A file that never stops changing (a log, say) uploads anyway after this long, and then at most this often
 const SETTLE_MAX_WAIT_MS = 2 * 60_000;
@@ -213,6 +217,76 @@ export class FilesMissingRefused extends Error {
     }
 }
 
+const MAX_REMEMBERED_SKIPPED = 2048;
+const MAX_SKIPPED_WARNINGS_PER_SUMMARY = 10;
+
+interface SkippedUnsafeName {
+    uid: string;
+    kind: 'file' | 'folder';
+    name: string;
+    problem: string;
+    folderRel?: string;
+}
+
+class SkippedNamesBatch {
+    count = 0;
+    hitCap = false;
+    readonly samples: SkippedUnsafeName[] = [];
+    // Track distinct known folders up to a cap so a flood across thousands of folders stays bounded too.
+    private readonly folders = new Set<string>();
+    private hasUnknownFolder = false;
+    private foldersOverflowed = false;
+    private singleFolderRel: string | undefined;
+
+    add(entry: SkippedUnsafeName): void {
+        this.count += 1;
+        if (this.samples.length < MAX_SKIPPED_WARNINGS_PER_SUMMARY) {
+            this.samples.push(entry);
+        }
+        if (entry.folderRel === undefined) {
+            this.hasUnknownFolder = true;
+            return;
+        }
+        if (!this.folders.has(entry.folderRel)) {
+            if (this.folders.size === 0) {
+                this.singleFolderRel = entry.folderRel;
+            }
+            if (this.folders.size < MAX_REMEMBERED_SKIPPED) {
+                this.folders.add(entry.folderRel);
+            } else {
+                this.foldersOverflowed = true;
+            }
+        }
+    }
+
+    get folderCount(): number {
+        return this.folders.size;
+    }
+
+    get hasOverflowedFolders(): boolean {
+        return this.foldersOverflowed;
+    }
+
+    get isSingleKnownFolder(): boolean {
+        return !this.hasUnknownFolder && this.folders.size === 1 && !this.foldersOverflowed;
+    }
+
+    get isMultiKnownFolders(): boolean {
+        return !this.hasUnknownFolder && (this.folders.size > 1 || this.foldersOverflowed);
+    }
+
+    get onlyFolderRel(): string | undefined {
+        return this.isSingleKnownFolder ? this.singleFolderRel : undefined;
+    }
+}
+
+function formatSkippedFolderWhere(folderRel: string | undefined): string {
+    if (folderRel === undefined) {
+        return '';
+    }
+    return ` in ${folderRel === '' ? 'My files' : quotedName(folderRel)}`;
+}
+
 // Whether a folder is there. Any failure to look counts as not there: this only ever holds back.
 function isFolderAt(dir: string): boolean {
     try {
@@ -220,6 +294,20 @@ function isFolderAt(dir: string): boolean {
     } catch {
         return false;
     }
+}
+
+// Whether an entry of a folder's listing is a symbolic link, by the type the listing gives; one it gives no type for (as
+// some disks do) is looked at on its own
+function isSymlinkEntry(folder: string, entry: Dirent): boolean {
+    const typeKnown =
+        entry.isFile() ||
+        entry.isDirectory() ||
+        entry.isSymbolicLink() ||
+        entry.isFIFO() ||
+        entry.isSocket() ||
+        entry.isBlockDevice() ||
+        entry.isCharacterDevice();
+    return typeKnown ? entry.isSymbolicLink() : lstatSync(path.join(folder, entry.name), { throwIfNoEntry: false })?.isSymbolicLink() === true;
 }
 
 // Whether an item (a path relative to a folder that is there) is in it; a link counts as there. Any failure to look
@@ -366,6 +454,8 @@ export class ProtonDriveSyncEngine {
     // Listings of subfolders fetched ahead (see LISTING_PREFETCH_CONCURRENCY)
     private readonly listingSlots: Slots;
     private readonly listingPrefetch: number;
+    // New files a sync pass downloads at once (see NEW_DOWNLOAD_CONCURRENCY)
+    private readonly newDownloadSlots: Slots;
     private readonly localWaiting = new Map<string, Promise<void>>();
     // Stopped: changes still waiting for their turn do nothing when it comes
     private stopped = false;
@@ -488,6 +578,8 @@ export class ProtonDriveSyncEngine {
             localChangeConcurrency?: number;
             // How many subfolder listings are fetched ahead at once (LISTING_PREFETCH_CONCURRENCY; 0: none; for tests)
             listingPrefetchConcurrency?: number;
+            // How many new files a sync pass downloads at once in one folder (NEW_DOWNLOAD_CONCURRENCY; for tests)
+            newDownloadConcurrency?: number;
             // For tests: when the coalesced state changes go out (see StateEvents)
             stateEventSchedule?: (run: () => void, delayMs: number) => () => void;
             // For tests: how long what is missing while held is taken as known (FILES_MISSING_CACHE_MS; see stillMissing)
@@ -520,6 +612,7 @@ export class ProtonDriveSyncEngine {
         this.localChangeSlots = new Slots(options.localChangeConcurrency ?? LOCAL_CHANGE_CONCURRENCY);
         this.listingPrefetch = options.listingPrefetchConcurrency ?? LISTING_PREFETCH_CONCURRENCY;
         this.listingSlots = new Slots(Math.max(1, this.listingPrefetch));
+        this.newDownloadSlots = new Slots(options.newDownloadConcurrency ?? NEW_DOWNLOAD_CONCURRENCY);
         this.stateEvents = new StateEvents(options.stateEventSchedule ? { schedule: options.stateEventSchedule } : {});
         const changed = (relPath: string, subtree: boolean) =>
             subtree ? this.stateEvents.touchSubtree(relPath) : this.stateEvents.touch(relPath);
@@ -554,43 +647,248 @@ export class ProtonDriveSyncEngine {
     }
 
     // Whether a node's name can't be one on this computer (see remoteNameProblem, #536): such a node, and everything in
-    // it, is left out of what is synced, indexed, listed in the drive and downloaded. Said once per node, by its uid, in
-    // the log and in the activity (the name only quoted: it is someone else's text). `folderRel` is where it was found,
-    // when known.
-    private skipsName(node: NodeEntity, folderRel?: string): boolean {
+    // it, is left out of what is synced, indexed, listed in the drive and downloaded. Remembered in a bounded set (with
+    // no eviction thrashing once full) and summarised per pass/operation so many bad names from a collaborator cannot
+    // flood the activity log (#542).
+    private skipsName(node: NodeEntity, folderRel?: string, batch?: SkippedNamesBatch): boolean {
         const name = getName(node);
         const problem = remoteNameProblem(name);
         if (problem === null) {
             return false;
         }
-        if (!this.unsafeNamesTold.has(node.uid)) {
+        if (this.unsafeNamesTold.has(node.uid)) {
+            return true;
+        }
+        let hitCap = false;
+        if (this.unsafeNamesTold.size < MAX_REMEMBERED_SKIPPED) {
             this.unsafeNamesTold.add(node.uid);
-            const kind = node.type === NodeType.Folder ? 'folder' : 'file';
-            const where = folderRel === undefined ? '' : ` in ${folderRel === '' ? 'My files' : folderRel}`;
-            this.logger.warn(
-                `Skipping a ${kind}${where} (${node.uid}) named ${quotedName(name)}: ${problem}, so it can't be a ${kind} on this computer. It stays in Proton Drive`,
-            );
-            this.stateDb.logActivity({
-                action: 'error',
-                localRelPath: folderRel || '/',
-                details: `Not synced: a ${kind} in Proton Drive is named ${quotedName(name)}, which can't be a name on this computer (${problem}). It stays in Proton Drive; rename it there to sync it`,
-            });
+        } else if (this.unsafeNamesOverflowReported) {
+            return true;
+        } else {
+            hitCap = true;
+        }
+        const entry: SkippedUnsafeName = {
+            uid: node.uid,
+            kind: node.type === NodeType.Folder ? 'folder' : 'file',
+            name,
+            problem,
+            folderRel,
+        };
+        const target = batch ?? this.passSkippedNames;
+        if (target !== null) {
+            target.add(entry);
+            if (hitCap) {
+                target.hitCap = true;
+            }
+        } else {
+            const single = new SkippedNamesBatch();
+            single.add(entry);
+            if (hitCap) {
+                single.hitCap = true;
+            }
+            this.emitSkippedNamesSummary(single);
         }
         return true;
     }
 
-    // Notes a symbolic link skipped inside the sync folder once per path, in the log and in Activity (#540).
+    private enterSkippedNamesBatch(): void {
+        if (this.skippedNamesDepth === 0) {
+            this.passSkippedNames = new SkippedNamesBatch();
+        }
+        this.skippedNamesDepth += 1;
+    }
+
+    private exitSkippedNamesBatch(): void {
+        if (this.skippedNamesDepth > 0) {
+            this.skippedNamesDepth -= 1;
+        }
+        if (this.skippedNamesDepth === 0) {
+            try {
+                this.flushSkippedNames();
+            } catch (error: unknown) {
+                this.logger.warn(`Could not record skipped-name summary: ${error}`);
+            }
+        }
+    }
+
+    private async withSkippedNamesBatch<T>(fn: () => Promise<T>): Promise<T> {
+        this.enterSkippedNamesBatch();
+        try {
+            return await fn();
+        } finally {
+            this.exitSkippedNamesBatch();
+        }
+    }
+
+    private flushSkippedNames(): void {
+        const pending = this.passSkippedNames;
+        this.passSkippedNames = null;
+        if (pending && pending.count > 0) {
+            this.emitSkippedNamesSummary(pending);
+        }
+    }
+
+    private emitSkippedNamesSummary(batch: SkippedNamesBatch): void {
+        if (batch.count === 0) {
+            return;
+        }
+        if (batch.hitCap) {
+            this.unsafeNamesOverflowReported = true;
+        }
+        const first = batch.samples[0]!;
+        for (const item of batch.samples) {
+            const where = formatSkippedFolderWhere(item.folderRel);
+            this.logger.warn(
+                `Skipping a ${item.kind}${where} (${item.uid}) named ${quotedName(item.name)}: ${item.problem}, so it can't be a ${item.kind} on this computer. It stays in Proton Drive`,
+            );
+        }
+        if (batch.count === 1) {
+            this.stateDb.logActivity({
+                action: 'error',
+                localRelPath: first.folderRel || '/',
+                details: `Not synced: a ${first.kind} in Proton Drive is named ${quotedName(first.name)}, which can't be a name on this computer (${first.problem}). It stays in Proton Drive; rename it there to sync it`,
+            });
+            return;
+        }
+        const localRelPath = batch.isSingleKnownFolder ? batch.onlyFolderRel || '/' : '/';
+        const where = batch.isSingleKnownFolder
+            ? formatSkippedFolderWhere(batch.onlyFolderRel)
+            : batch.isMultiKnownFolders
+              ? ` across ${batch.folderCount}${batch.hasOverflowedFolders ? '+' : ''} folders`
+              : '';
+        if (batch.count > batch.samples.length) {
+            const extra = batch.count - batch.samples.length;
+            this.logger.warn(
+                extra === 1
+                    ? `Skipping 1 more item${where} whose name can't be on this computer. It stays in Proton Drive`
+                    : `Skipping ${extra} more items${where} whose names can't be on this computer. They stay in Proton Drive`,
+            );
+        }
+        this.stateDb.logActivity({
+            action: 'error',
+            localRelPath,
+            details: `Not synced: ${batch.count} items${where} in Proton Drive have names that can't be on this computer (for example ${quotedName(first.name)}: ${first.problem}). They stay in Proton Drive; rename them there to sync them`,
+        });
+    }
+
+    // Notes a symbolic link skipped inside the sync folder once per path, in the log and in Activity (#540). What a sync
+    // before that recorded through the link is no longer acted on, first (see dropRecordsAtLink, #578).
     private noteSkippedSymlink(relPath: string): void {
+        const dropped = this.dropRecordsAtLink(relPath);
         if (this.skippedSymlinksTold.has(relPath)) {
+            return;
+        }
+        if (this.skippedSymlinksTold.size >= MAX_REMEMBERED_SKIPPED) {
+            if (!this.skippedSymlinksOverflowReported) {
+                this.skippedSymlinksOverflowReported = true;
+                this.logger.warn("Skipping additional symbolic links: symbolic links aren't synced and stay on this computer");
+                this.stateDb.logActivity({
+                    action: 'error',
+                    localRelPath: '/',
+                    details: "Not synced: additional symbolic links in the sync folder were skipped. Symbolic links aren't synced and stay on this computer",
+                });
+            }
             return;
         }
         this.skippedSymlinksTold.add(relPath);
         this.logger.warn(`Skipping symbolic link ${quotedName(relPath)}: symbolic links aren't synced and stay on this computer`);
+        const before = dropped > 0 ? '. What was synced through it before stays in Proton Drive as it is, no longer synced from here' : '';
         this.stateDb.logActivity({
             action: 'error',
             localRelPath: relPath,
-            details: `Not synced: ${quotedName(relPath)} is a symbolic link. Symbolic links aren't synced and stay on this computer`,
+            details: `Not synced: ${quotedName(relPath)} is a symbolic link. Symbolic links aren't synced and stay on this computer${before}`,
         });
+    }
+
+    // A symbolic link inside the local root at a recorded path, or above one (#578). A sync before #540 followed links,
+    // and recorded what it synced through one as for any other item. Nothing syncs through a link any more, so those
+    // records only mislead: the items read as synced, and once the link is removed or replaced, as the user deleting
+    // what was synced, which trashes the cloud copies. So they are dropped, the first time the link is seen, before
+    // anything acts on them. Only the records go: nothing on disk is touched (the link and what it leads to included),
+    // and nothing in Proton Drive. What Proton Drive has there is new to this computer from then on, as anything never
+    // synced here is: online only, or downloaded where it is kept here once the link is gone; never trashed for it.
+    // Said once per link (its records are gone after), in the log. Answers how many records went.
+    private dropRecordsAtLink(linkRel: string): number {
+        let count = 0;
+        try {
+            count = this.stateDb.countItemsUnder(linkRel);
+            if (count === 0 || !lstatSync(this.localPath(linkRel), { throwIfNoEntry: false })?.isSymbolicLink()) {
+                return 0;
+            }
+            this.stateDb.removeItemByPath(linkRel);
+        } catch (error: unknown) {
+            this.logger.warn(`Could not drop the records under symbolic link ${quotedName(linkRel)}: ${error}`);
+            return 0;
+        }
+        if (this.linkRecordsDropsTold < MAX_REMEMBERED_SKIPPED) {
+            this.linkRecordsDropsTold += 1;
+            this.logger.warn(
+                `Dropped the records of ${count} ${count === 1 ? 'item' : 'items'} at or under symbolic link ${quotedName(linkRel)}, synced through it before symbolic links were skipped: nothing on this computer or in Proton Drive was changed, and what Proton Drive has there stays as it is`,
+            );
+        } else if (this.linkRecordsDropsTold === MAX_REMEMBERED_SKIPPED) {
+            this.linkRecordsDropsTold += 1;
+            this.logger.warn(
+                'Dropped the records under more symbolic links, synced through them before symbolic links were skipped: nothing on this computer or in Proton Drive was changed',
+            );
+        }
+        return count;
+    }
+
+    // Each symbolic link inside the local root at a recorded path or above one, found from the records, has its records
+    // dropped (see dropRecordsAtLink, #578), and is noted as skipped. At each start, before anything reads the records:
+    // a link removed or replaced while the daemon was stopped is found no more, and the watcher's first report of it, or
+    // the first pass, would take what was behind it for deleted. Also before the first pass of an engine that wasn't
+    // started (the CLI's). Each folder on the records' paths is listed once, by the types its listing gives (no look at
+    // each file: a start with many records stays quick); one that can't be listed (missing, not a folder) holds no link.
+    private dropRecordsAtLinks(): void {
+        this.linksLookedAt = true;
+        const root = this.localRoot();
+        const linksIn = new Map<string, Set<string> | null>(); // the names of the links in each folder listed
+        const linkNamesIn = (folderRel: string): Set<string> | null => {
+            let names = linksIn.get(folderRel);
+            if (names === undefined) {
+                names = null;
+                try {
+                    const folder = localPathIn(root, folderRel);
+                    names = new Set();
+                    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+                        if (isSymlinkEntry(folder, entry)) {
+                            names.add(entry.name);
+                        }
+                    }
+                } catch {
+                    names = null; // Missing, not a folder, or can't be read: nothing below it is looked at
+                }
+                linksIn.set(folderRel, names);
+            }
+            return names;
+        };
+        const links = new Set<string>();
+        let paths: string[];
+        try {
+            paths = this.stateDb.getAllItemPaths();
+        } catch (error: unknown) {
+            this.logger.warn(`Could not look for symbolic links at the records' paths: ${error}`);
+            return;
+        }
+        for (const relPath of paths) {
+            let folder = '';
+            for (const name of relPath.split('/')) {
+                const names = linkNamesIn(folder);
+                if (names === null) {
+                    break;
+                }
+                const rel = folder ? `${folder}/${name}` : name;
+                if (names.has(name)) {
+                    links.add(rel);
+                    break;
+                }
+                folder = rel;
+            }
+        }
+        for (const link of links) {
+            this.noteSkippedSymlink(link);
+        }
     }
 
     private symlinkIn(relPath: string): string | null {
@@ -759,6 +1057,7 @@ export class ProtonDriveSyncEngine {
     private async startNow(options: { backgroundInitialReconcile?: boolean }): Promise<void> {
         this.resumeIfPauseEnded();
         this.dropUnsafePaths(); // Before anything reads the records: whether the files are there, say (#536)
+        this.dropRecordsAtLinks(); // Before the watcher starts, and before any pass (#578)
         const settings = this.stateDb.getSettings();
         // Made only on a fresh install (no records): a missing folder with records is the files missing (see filesGone)
         if (!this.filesGone(true)) {
@@ -1448,6 +1747,9 @@ export class ProtonDriveSyncEngine {
             return;
         }
         this.dropUnsafePaths(); // Before the pass reads the records (#536)
+        if (!this.linksLookedAt) {
+            this.dropRecordsAtLinks(); // An engine that wasn't started (the CLI's) looks before its first pass (#578)
+        }
         if (this.filesGone(true)) {
             return; // Looked at again at the next pass
         }
@@ -1457,6 +1759,7 @@ export class ProtonDriveSyncEngine {
         let keepConfirmation = false;
 
         this.reconcileRunning = true;
+        this.enterSkippedNamesBatch();
         this.state = 'syncing';
         this.currentAction = 'Starting sync...';
         this.lastError = null;
@@ -1555,6 +1858,7 @@ export class ProtonDriveSyncEngine {
             });
         } finally {
             this.reconcileRunning = false;
+            this.exitSkippedNamesBatch();
             // Also after a pass that failed or was cut short: what is missing is looked at here, not in the pass
             try {
                 this.lookAfterHold(confirmation);
@@ -2303,6 +2607,7 @@ export class ProtonDriveSyncEngine {
         if (conflict.resolved) {
             throw new ConflictRefusedError(409, `Conflict #${conflictId} is already resolved`);
         }
+        this.refuseUnsafeConflictPath(conflict);
         if (this.resolvingConflicts.has(conflictId)) {
             throw new ConflictRefusedError(409, `Conflict #${conflictId} is being resolved`);
         }
@@ -2336,11 +2641,19 @@ export class ProtonDriveSyncEngine {
         return this.stateDb.getConflictById(conflictId)!;
     }
 
+    private refuseUnsafeConflictPath(conflict: { id: number; localRelPath: string }): void {
+        const pathProblem = conflict.localRelPath === '' ? 'it is the folder itself' : relPathProblem(conflict.localRelPath);
+        if (pathProblem !== null) {
+            throw new ConflictRefusedError(409, `Conflict #${conflict.id} has an unsafe path (${pathProblem})`);
+        }
+    }
+
     private async resolveUnresolvedConflict(
         conflict: ConflictRecord,
         choice: 'keep-both' | 'keep-local' | 'keep-remote',
     ): Promise<void> {
         const conflictId = conflict.id;
+        this.refuseUnsafeConflictPath(conflict);
         const symlinkRel = this.symlinkIn(conflict.localRelPath);
         if (symlinkRel !== null) {
             this.noteSkippedSymlink(symlinkRel);
@@ -2821,6 +3134,12 @@ export class ProtonDriveSyncEngine {
     // that replaced the one synced here. Those stay in the cloud: only the items that had local copies are trashed, and
     // the folder is left online-only.
     private async trashForDeletedLocal(relPath: string, remoteNode: NodeEntity): Promise<void> {
+        const symlinkRel = this.symlinkIn(relPath);
+        if (symlinkRel !== null) {
+            // Nothing at or under a link is synced, so nothing there is ever taken for deleted: its records go (#578)
+            this.noteSkippedSymlink(symlinkRel);
+            return;
+        }
         if (this.isResolvingWithin(relPath)) {
             // A conflict of it, or of something in it, is being resolved (by hand or by the setting, #140, #143): that
             // decides, and the next look after it sees the delete
@@ -4077,7 +4396,9 @@ export class ProtonDriveSyncEngine {
                     return false;
                 }
             }
-            if (findSymlinkInPath(root, toRel) !== null || findSymlinkInPath(root, fromRel) !== null) {
+            const symlinkRel = findSymlinkInPath(root, fromRel) ?? findSymlinkInPath(root, toRel);
+            if (symlinkRel !== null) {
+                this.noteSkippedSymlink(symlinkRel); // A record at or under a link goes (#578): nothing follows it
                 return false;
             }
             const fromPath = localPathIn(root, fromRel);
@@ -5000,7 +5321,15 @@ export class ProtonDriveSyncEngine {
     private readonly loggedPlaceholderClashes = new Set<string>();
     // Nodes skipped for a name that can't be one on this computer, already said (see skipsName)
     private readonly unsafeNamesTold = new Set<string>();
+    private unsafeNamesOverflowReported = false;
     private readonly skippedSymlinksTold = new Set<string>();
+    private skippedSymlinksOverflowReported = false;
+    // How many links' records were dropped and said in the log (see dropRecordsAtLink)
+    private linkRecordsDropsTold = 0;
+    // Whether the records' paths were looked at for links since this engine was made (see dropRecordsAtLinks)
+    private linksLookedAt = false;
+    private passSkippedNames: SkippedNamesBatch | null = null;
+    private skippedNamesDepth = 0;
 
     private refusePlaceholder(rel: string): void {
         if (this.placeholderAt(rel)) {
@@ -5075,8 +5404,9 @@ export class ProtonDriveSyncEngine {
     // What the file manager shows on a folder and each of its children, in a fixed number of queries (see
     // AvailabilityPolicy.childStates): the availability, and a transfer under way, an error or a conflict at the item or
     // anywhere below it, as recorded. A child that is a local item matching an ignore pattern gets null (no emblem); one not in Proton
-    // Drive yet is waiting to upload (syncing). Hidden items are left out, as the drive leaves them out. Null when the
-    // path isn't a folder of the drive, or while the files are moving.
+    // Drive yet is waiting to upload (syncing). Hidden items are left out, as the drive leaves them out. A symbolic link
+    // gets null too, whatever Proton Drive has at its name: it isn't synced (#540, #586). Null when the path isn't a
+    // folder of the drive, or is a link or under one, or while the files are moving.
     itemStates(relPath: string): FolderStates | null {
         let rel: string;
         try {
@@ -5091,7 +5421,16 @@ export class ProtonDriveSyncEngine {
         if (rel !== '' && (matchesIgnorePatterns(rel, ignorePatterns) || this.policy.hiddenBy(rel) !== null)) {
             return null;
         }
-        const localNames = this.localChildNames(rel);
+        try {
+            if (this.symlinkIn(rel) !== null) {
+                return null;
+            }
+        } catch {
+            return null;
+        }
+        const local = this.localChildren(rel);
+        const localNames = local?.names ?? null;
+        const links = local?.links ?? new Set<string>();
         const folder = this.liveIndexEntry(rel);
         if (!folder || folder.type !== 'folder') {
             // A folder made here and not uploaded yet: everything in it waits to upload, but what was cut short (#300)
@@ -5124,7 +5463,8 @@ export class ProtonDriveSyncEngine {
             ) {
                 continue;
             }
-            children[child.name] = { availability: state, transfer: transfers.get(child.name) ?? null };
+            // A link here at its name isn't that item, however Proton Drive's is kept: no state (#586)
+            children[child.name] = links.has(child.name) ? null : { availability: state, transfer: transfers.get(child.name) ?? null };
         }
         for (const name of localNames ?? []) {
             if (!(name in children) && !availability.has(name)) {
@@ -5282,11 +5622,28 @@ export class ProtonDriveSyncEngine {
 
     // The names in a folder of the local root (engine temp files left out), or null when it isn't a folder here
     private localChildNames(rel: string): string[] | null {
+        return this.localChildren(rel)?.names ?? null;
+    }
+
+    // The same, with which of them are symbolic links
+    private localChildren(rel: string): { names: string[]; links: Set<string> } | null {
         try {
             if (this.symlinkIn(rel) !== null) {
                 return null;
             }
-            return readdirSync(this.localPath(rel)).filter((name) => !isEngineTempName(name));
+            const folder = this.localPath(rel);
+            const names: string[] = [];
+            const links = new Set<string>();
+            for (const entry of readdirSync(folder, { withFileTypes: true })) {
+                if (isEngineTempName(entry.name)) {
+                    continue;
+                }
+                names.push(entry.name);
+                if (isSymlinkEntry(folder, entry)) {
+                    links.add(entry.name);
+                }
+            }
+            return { names, links };
         } catch {
             return null;
         }
@@ -8135,26 +8492,28 @@ export class ProtonDriveSyncEngine {
             const remoteMap = new Map<string, NodeEntity>([[relPath, node]]);
             const onlineOnly: OnlineOnlyFolder[] = [];
             this.currentAction = `Syncing ${relPath}`;
-            await this.observingLocal(async (since) => {
-                await this.reconcileSinglePath(
-                    relPath,
-                    node,
-                    localInfo,
-                    this.stateDb.getItemByPath(relPath) ?? undefined,
-                    remoteMap,
-                    settings,
-                    since,
-                );
-                const isLocalFolder = await lstat(localFullPath).then(
-                    (s) => s.isDirectory(),
-                    () => false,
-                );
-                if (node.type === NodeType.Folder && isLocalFolder) {
-                    await this.reconcileDirectoryIncremental(node, relPath, remoteMap, settings, since, onlineOnly);
-                }
+            await this.withSkippedNamesBatch(async () => {
+                await this.observingLocal(async (since) => {
+                    await this.reconcileSinglePath(
+                        relPath,
+                        node,
+                        localInfo,
+                        this.stateDb.getItemByPath(relPath) ?? undefined,
+                        remoteMap,
+                        settings,
+                        since,
+                    );
+                    const isLocalFolder = await lstat(localFullPath).then(
+                        (s) => s.isDirectory(),
+                        () => false,
+                    );
+                    if (node.type === NodeType.Folder && isLocalFolder) {
+                        await this.reconcileDirectoryIncremental(node, relPath, remoteMap, settings, since, onlineOnly);
+                    }
+                });
+                // A pin always reads its own subtree in full
+                await this.crawlOnlineOnly(onlineOnly);
             });
-            // A pin always reads its own subtree in full
-            await this.crawlOnlineOnly(onlineOnly);
         } catch (error: unknown) {
             this.logger.warn(`Could not download ${relPath} now; the next sync tries again: ${error}`);
         } finally {
@@ -8504,9 +8863,6 @@ export class ProtonDriveSyncEngine {
             if (relPath !== '' && this.index.getByUid(folder.uid)?.relPath !== relPath) {
                 return false;
             }
-            for (const child of children) {
-                this.skipsName(child, relPath);
-            }
             let docFolders: string[] = [];
             this.indexWrite(() => {
                 this.index.replaceChildren(folder.uid, relPath, this.indexEntries(children, relPath));
@@ -8520,6 +8876,13 @@ export class ProtonDriveSyncEngine {
                     }),
                 );
             });
+            const batch = this.passSkippedNames === null ? new SkippedNamesBatch() : undefined;
+            for (const child of children) {
+                this.skipsName(child, relPath, batch);
+            }
+            if (batch && batch.count > 0) {
+                this.emitSkippedNamesSummary(batch);
+            }
             for (const child of children) {
                 this.givenUpMoves.delete(child.uid);
             }
@@ -8549,49 +8912,51 @@ export class ProtonDriveSyncEngine {
         relPath: string,
         opts: { unsupportedIn?: Set<string>; replayFirst?: boolean } = {},
     ): Promise<boolean> {
-        const { unsupportedIn, replayFirst = false } = opts;
-        if (replayFirst) {
-            await this.replayAskedDuringPass();
-            relPath = this.index.getByUid(node.uid)?.relPath ?? relPath;
-        }
-        if (this.stateDb.getSettings().paused || this.index.getByUid(node.uid)?.relPath !== relPath) {
-            return false;
-        }
-        if (this.policy.hiddenBy(relPath)?.hide === 'hidden') {
-            return true;
-        }
-        let children: NodeEntity[];
-        try {
-            children = await listFolderChildren(this.sdk, node);
-        } catch (error: unknown) {
-            this.logger.warn(`Could not list ${relPath} for the remote index: ${error}`);
-            return false;
-        }
-        if (replayFirst) {
-            const now = this.index.getByUid(node.uid)?.relPath;
-            if (now === undefined) {
+        return this.withSkippedNamesBatch(async () => {
+            const { unsupportedIn, replayFirst = false } = opts;
+            if (replayFirst) {
+                await this.replayAskedDuringPass();
+                relPath = this.index.getByUid(node.uid)?.relPath ?? relPath;
+            }
+            if (this.stateDb.getSettings().paused || this.index.getByUid(node.uid)?.relPath !== relPath) {
                 return false;
             }
-            if (this.policy.hiddenBy(now)?.hide === 'hidden') {
+            if (this.policy.hiddenBy(relPath)?.hide === 'hidden') {
                 return true;
             }
-            relPath = now;
-        }
-        if (!this.recordListing(node, relPath, children)) {
-            return false;
-        }
-        // A child whose name can't be one on this computer (#536) is left out like a Doc: what holds one is never all here
-        if (unsupportedIn && children.some((child) => entryFromNode(child, relPath) === null)) {
-            unsupportedIn.add(relPath);
-        }
-        let complete = true;
-        for (const child of children) {
-            const name = syncableName(child);
-            if (child.type === NodeType.Folder && name !== null) {
-                complete = (await this.indexRemoteSubtree(child, childRel(relPath, name), opts)) && complete;
+            let children: NodeEntity[];
+            try {
+                children = await listFolderChildren(this.sdk, node);
+            } catch (error: unknown) {
+                this.logger.warn(`Could not list ${relPath} for the remote index: ${error}`);
+                return false;
             }
-        }
-        return complete;
+            if (replayFirst) {
+                const now = this.index.getByUid(node.uid)?.relPath;
+                if (now === undefined) {
+                    return false;
+                }
+                if (this.policy.hiddenBy(now)?.hide === 'hidden') {
+                    return true;
+                }
+                relPath = now;
+            }
+            if (!this.recordListing(node, relPath, children)) {
+                return false;
+            }
+            // A child whose name can't be one on this computer (#536) is left out like a Doc: what holds one is never all here
+            if (unsupportedIn && children.some((child) => entryFromNode(child, relPath) === null)) {
+                unsupportedIn.add(relPath);
+            }
+            let complete = true;
+            for (const child of children) {
+                const name = syncableName(child);
+                if (child.type === NodeType.Folder && name !== null) {
+                    complete = (await this.indexRemoteSubtree(child, childRel(relPath, name), opts)) && complete;
+                }
+            }
+            return complete;
+        });
     }
 
     // Syncs a folder that is on this computer and, depth first, its subfolders that are too. Remote folders that aren't
@@ -8630,13 +8995,14 @@ export class ProtonDriveSyncEngine {
         this.currentAction = `Listing /my-files/${prefix || ''}`;
         const remoteChildren = await (prefetched ?? listFolderChildren(this.sdk, folderNode));
         // Record the whole listing (ignored children too) before any child is reconciled
-        this.recordListing(folderNode, prefix, remoteChildren);
+        const recorded = this.recordListing(folderNode, prefix, remoteChildren);
+        const fallbackBatch = !recorded && this.passSkippedNames === null ? new SkippedNamesBatch() : undefined;
         const freshSettings = this.stateDb.getSettings();
         const remoteChildByName = new Map<string, NodeEntity>();
         for (const child of remoteChildren) {
             // Never synced, nor anything in it: its name would lead elsewhere than an item of this folder (#536). Like
             // anything else Proton Drive has that isn't here, it never reads as gone from here either
-            if (this.skipsName(child, prefix)) {
+            if (recorded ? syncableName(child) === null : this.skipsName(child, prefix, fallbackBatch)) {
                 continue;
             }
             const name = getName(child);
@@ -8645,6 +9011,9 @@ export class ProtonDriveSyncEngine {
                 remoteChildByName.set(name, child);
                 remoteMap.set(relPath, child);
             }
+        }
+        if (fallbackBatch && fallbackBatch.count > 0) {
+            this.emitSkippedNamesSummary(fallbackBatch);
         }
 
         const localEntries = await readdir(localDirFullPath, { withFileTypes: true }).catch(() => []);
@@ -8701,19 +9070,15 @@ export class ProtonDriveSyncEngine {
             }
         }
 
-        // Direct children previously tracked in DB under this prefix
-        const allDbItems = this.stateDb.getAllItems();
+        // Direct children previously tracked in DB under this prefix (only those: reading every record for each folder
+        // made a pass over many folders slower with every record)
         const dbChildByName = new Map<string, SyncedItemRecord>();
-        for (const item of allDbItems) {
+        for (const item of this.stateDb.getChildItems(prefix)) {
             if (relPathProblem(item.localRelPath) !== null) {
                 continue; // Never acted on (#536): dropped at the start of the pass
             }
-            const itemDir = path.posix.dirname(item.localRelPath);
-            const expectedDir = prefix || '.';
-            if (itemDir === expectedDir) {
-                if (!matchesIgnorePatterns(item.localRelPath, freshSettings.ignorePatterns)) {
-                    dbChildByName.set(path.posix.basename(item.localRelPath), item);
-                }
+            if (!matchesIgnorePatterns(item.localRelPath, freshSettings.ignorePatterns)) {
+                dbChildByName.set(path.posix.basename(item.localRelPath), item);
             }
         }
 
@@ -8760,63 +9125,117 @@ export class ProtonDriveSyncEngine {
         }
 
         const subFoldersToRecurse: Array<{ node: NodeEntity; relPath: string; newlyCreated: boolean }> = [];
+        // New files being downloaded alongside each other, all done before what comes after them in this folder, and
+        // before the pass is over, however it ends: none is left running after it. Each one's failure is recorded on its
+        // own; the first that would end the pass (offline, a 5xx, a rate limit: see itemFailed) is kept here, no other
+        // starts after it, and it ends the pass once those going are done.
+        const newDownloads: Promise<void>[] = [];
+        let temporaryError: { error: unknown } | null = null;
+        const newDownloadsDone = async (): Promise<void> => {
+            await Promise.allSettled(newDownloads.splice(0));
+            if (temporaryError) {
+                throw temporaryError.error;
+            }
+        };
 
-        for (const name of childNames) {
-            const stepSettings = this.stateDb.getSettings();
-            if (stepSettings.paused) {
-                return;
-            }
-            const relPath = prefix ? `${prefix}/${name}` : name;
-            if (matchesIgnorePatterns(relPath, stepSettings.ignorePatterns)) {
-                continue;
-            }
-            if (this.policy.hiddenBy(relPath)?.hide === 'hidden') {
-                continue; // Skipped entirely: not downloaded, uploaded or trashed, and its listing is not fetched
-            }
-            if (this.syncingFolders.has(relPath)) {
-                // Being synced on its own right now (just pinned); avoid concurrent duplicate work
-                continue;
-            }
-            if (this.awaitsRemoteOp(relPath, remoteChildByName.get(name)?.uid)) {
-                continue; // Nor what is in it: a rename, move or delete through the drive is on its way to Proton Drive
-            }
-
-            const backingOff = this.failingItems.get(relPath);
-            if (backingOff && Date.now() < backingOff.retryAt) {
-                failed.push({ relPath, message: backingOff.message }); // Still failing, as far as this pass knows
-                continue;
-            }
-
-            this.currentAction = `Syncing ${relPath}`;
-            const remoteChild = remoteChildByName.get(name);
-            const localChild = localChildByName.get(name);
-            const dbRecord = dbChildByName.get(name);
-
-            try {
-                await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
-            } catch (error: unknown) {
-                this.itemFailed(relPath, error, failed);
-                continue; // Nor what is in it, this pass
-            }
-
-            const resolvedFolderNode = remoteMap.get(relPath) ?? remoteChild;
-            const localStillExists = await lstat(this.localPath(relPath))
-                .then((s) => s.isDirectory())
-                .catch(() => false);
-            if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder && localStillExists) {
-                const newlyCreated = !remoteChild;
-                if (newlyCreated) {
-                    // Keep newly created folders marked syncing until their subtree has been scanned and uploaded (#53)
-                    this.markPendingUpload(relPath);
+        try {
+            for (const name of childNames) {
+                const stepSettings = this.stateDb.getSettings();
+                if (stepSettings.paused || temporaryError) {
+                    await newDownloadsDone(); // Those already going finish; a temporary error of one ends the pass
+                    return;
                 }
-                subFoldersToRecurse.push({ node: resolvedFolderNode, relPath, newlyCreated }); // Its failure is forgotten once listed
-                continue;
+                const relPath = prefix ? `${prefix}/${name}` : name;
+                if (matchesIgnorePatterns(relPath, stepSettings.ignorePatterns)) {
+                    continue;
+                }
+                if (this.policy.hiddenBy(relPath)?.hide === 'hidden') {
+                    continue; // Skipped entirely: not downloaded, uploaded or trashed, and its listing is not fetched
+                }
+                if (this.syncingFolders.has(relPath)) {
+                    // Being synced on its own right now (just pinned); avoid concurrent duplicate work
+                    continue;
+                }
+                if (this.awaitsRemoteOp(relPath, remoteChildByName.get(name)?.uid)) {
+                    continue; // Nor what is in it: a rename, move or delete through the drive is on its way to Proton Drive
+                }
+
+                const backingOff = this.failingItems.get(relPath);
+                if (backingOff && Date.now() < backingOff.retryAt) {
+                    failed.push({ relPath, message: backingOff.message }); // Still failing, as far as this pass knows
+                    continue;
+                }
+
+                this.currentAction = `Syncing ${relPath}`;
+                const remoteChild = remoteChildByName.get(name);
+                const localChild = localChildByName.get(name);
+                const dbRecord = dbChildByName.get(name);
+
+                // A new file: in Proton Drive, and nothing of it here, neither a copy nor a record. Its download decides
+                // nothing about anything else (it only ever adds a file where there was none), so several go at once.
+                // Anything else (an edit on either side, a move, a delete, a collision, a folder) waits until everything
+                // before it in this folder is done, new files included: it is reached as it was when all went one by one.
+                // The pass goes on once this one has its turn, not before: only one at a time waits for a slot, so a pause, a
+                // hold for a move or a pin's own downloads wait for those going, not for the whole folder. Paused, held or
+                // ended while it waited, it doesn't start: the next pass downloads it.
+                if (remoteChild && remoteChild.type !== NodeType.Folder && !localChild && !dbRecord) {
+                    let turn!: () => void;
+                    const started = new Promise<void>((resolve) => (turn = resolve));
+                    newDownloads.push(
+                        this.newDownloadSlots.run(async () => {
+                            turn();
+                            try {
+                                if (temporaryError || this.holding() || this.stateDb.getSettings().paused) {
+                                    return;
+                                }
+                                await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
+                                this.forgetFailure(relPath);
+                            } catch (error: unknown) {
+                                try {
+                                    this.itemFailed(relPath, error, failed);
+                                } catch (ending: unknown) {
+                                    temporaryError ??= { error: ending }; // Kept before its slot is handed on: no other starts
+                                }
+                            }
+                        }),
+                    );
+                    await started;
+                    continue;
+                }
+
+                await newDownloadsDone();
+                try {
+                    await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
+                } catch (error: unknown) {
+                    this.itemFailed(relPath, error, failed);
+                    continue; // Nor what is in it, this pass
+                }
+
+                const resolvedFolderNode = remoteMap.get(relPath) ?? remoteChild;
+                const localStillExists = await lstat(this.localPath(relPath))
+                    .then((s) => s.isDirectory())
+                    .catch(() => false);
+                if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder && localStillExists) {
+                    const newlyCreated = !remoteChild;
+                    if (newlyCreated) {
+                        // Keep newly created folders marked syncing until their subtree has been scanned and uploaded (#53)
+                        this.markPendingUpload(relPath);
+                    }
+                    subFoldersToRecurse.push({ node: resolvedFolderNode, relPath, newlyCreated }); // Its failure is forgotten once listed
+                    continue;
+                }
+                this.forgetFailure(relPath);
+                if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder) {
+                    onlineOnly.push({ node: resolvedFolderNode, relPath });
+                }
             }
-            this.forgetFailure(relPath);
-            if (resolvedFolderNode && resolvedFolderNode.type === NodeType.Folder) {
-                onlineOnly.push({ node: resolvedFolderNode, relPath });
-            }
+        } finally {
+            // Whatever ends the loop, a check that throws included: none is left running after the pass, and none's own
+            // failure takes the place of what ended it
+            await Promise.allSettled(newDownloads.splice(0));
         }
+
+        await newDownloadsDone();
 
         for (const sub of subFoldersToRecurse) {
             const nextSettings = this.stateDb.getSettings();

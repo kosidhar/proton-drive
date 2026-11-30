@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { NodeEntity } from '@protontech/drive-sdk';
 import { launchDesktopWindow } from '../gui/launcher';
 import { ensureSystemTrayIndicator, sendDesktopNotification } from '../linux/notifications';
-import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, startSyncDaemon } from '../daemon/daemonServer';
+import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, startSyncDaemon, wireSyncLogging } from '../daemon/daemonServer';
 import {
     DEFAULT_APP_VERSION,
     DEFAULT_CLIENT_UID_PREFIX,
@@ -118,6 +118,22 @@ async function createStandaloneRuntime(verbose = false) {
         enableConsoleLog: verbose,
         enableMetrics: false,
     });
+}
+
+// Standalone CLI commands (sync, conflicts resolve) wire sync logging the same way the daemon does (#188)
+export function createStandaloneSyncEngine(
+    runtime: Pick<Awaited<ReturnType<typeof createStandaloneRuntime>>, 'sdk' | 'eventsManager' | 'auth' | 'config' | 'getLogger'>,
+    stateDb: SyncStateDatabase,
+): ProtonDriveSyncEngine {
+    const syncLogger = wireSyncLogging(runtime, stateDb);
+    return new ProtonDriveSyncEngine(
+        runtime.sdk,
+        runtime.eventsManager,
+        runtime.auth,
+        stateDb,
+        syncLogger,
+        { backingDir: backingDirFor(runtime.config.appDir) },
+    );
 }
 
 // The line under "Account:" saying where the session is kept; nothing when signed out or unknown
@@ -344,14 +360,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
             }
             const stateDbPath = path.join(runtime.config.appDir, 'ubuntu-sync-state.sqlite');
             const stateDb = new SyncStateDatabase(stateDbPath);
-            const engine = new ProtonDriveSyncEngine(
-                runtime.sdk,
-                runtime.eventsManager,
-                runtime.auth,
-                stateDb,
-                runtime.logger,
-                { backingDir: backingDirFor(runtime.config.appDir) },
-            );
+            const engine = createStandaloneSyncEngine(runtime, stateDb);
             // As the daemon does, in case this is the first sync since Cloud only folders were retired
             await migrateExcludedFolders(stateDb, engine.availability, stateDbPath, engine.localRoot());
             console.log(`Syncing ${stateDb.getSettings().syncDir} with Proton Drive...`);
@@ -450,14 +459,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
             if (sub === 'resolve') {
                 const id = Number(args[2]);
                 const choice = args[3] as 'keep-both' | 'keep-local' | 'keep-remote';
-                const engine = new ProtonDriveSyncEngine(
-                    runtime.sdk,
-                    runtime.eventsManager,
-                    runtime.auth,
-                    stateDb,
-                    runtime.logger,
-                    { backingDir: backingDirFor(runtime.config.appDir) },
-                );
+                const engine = createStandaloneSyncEngine(runtime, stateDb);
                 const resolved = await engine.resolveConflictManually(id, choice);
                 console.log(`Conflict #${id} (${resolved.localRelPath}) resolved with ${choice}.`);
             } else {
