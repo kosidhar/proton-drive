@@ -350,6 +350,14 @@ class MenuTest(unittest.TestCase):
         h.release()
         self.assertEqual(h.notes, [("Can't hide pinned.txt", reason)])
 
+    def test_a_refusal_names_the_action_asked_for(self):
+        for action in ("pin", "free", "hide"):
+            self.h.notes.clear()
+            self.h.answers["/availability"] = lambda body: {"state": "pinned", "kept": [], "refused": "because"}
+            self.h.files.act(action, [f"{ROOT}/Docs/pinned.txt"])
+            self.h.release()
+            self.assertEqual(self.h.notes, [(f"Can't {action} pinned.txt", "because")], action)
+
     def test_kept_items_are_added_up(self):
         h = self.h
         h.answers["/availability"] = lambda body: {"state": "downloaded", "kept": ["x", "y"] if body["path"].endswith("pinned.txt") else ["z"], "refused": None}
@@ -522,6 +530,17 @@ class FileMenuTest(unittest.TestCase):
         self.h.files.copy_link(f"{ROOT}/Docs/local.txt")
         self.h.release()
         self.assertEqual(self.h.notes, [("Couldn't copy the link", "No clipboard is available")])
+
+
+class NotifyTest(unittest.TestCase):
+    def test_notify_send_gets_dashdash_before_title_and_body_and_markup_is_escaped(self):
+        with mock.patch.object(ext, "_spawn_detached") as spawn:
+            ext._notify("Can't hide <b>", "-h & --version")
+        argv = spawn.call_args.args[0]
+        self.assertEqual(argv[0], "notify-send")
+        self.assertEqual(argv[-3:], ["--", "Can't hide &lt;b&gt;", "-h &amp; --version"])
+        self.assertEqual(argv.index("--"), len(argv) - 3)
+        self.assertEqual(ext.markup_escape("a<b>&c"), "a&lt;b&gt;&amp;c")
 
 
 if __name__ == "__main__":

@@ -422,9 +422,24 @@ class FileTracker:
         self.paths.clear()
 
 
+def markup_escape(text: str) -> str:
+    """notify-send reads markup in a title and body: & < > in a file name would be taken as tags."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _notify(title: str, body: str) -> None:
     try:
-        _spawn_detached(["notify-send", "--app-name=Proton Drive", "--icon=io.github.kosidhar.ProtonDrive", title, body])
+        # "--" ends notify-send's options, so a name that starts with "-" (a file named -h) is text
+        _spawn_detached(
+            [
+                "notify-send",
+                "--app-name=Proton Drive",
+                "--icon=io.github.kosidhar.ProtonDrive",
+                "--",
+                markup_escape(title),
+                markup_escape(body),
+            ]
+        )
     except OSError:
         pass
 
@@ -639,7 +654,7 @@ class ProtonDriveNemoFiles:
             if not isinstance(result, dict):
                 continue
             if result.get("refused"):
-                self.notify(f"Can't hide {safe_name(path)}", str(result["refused"]))
+                self.notify(f"Can't {action} {safe_name(path)}", str(result["refused"]))
             kept += len(result.get("kept") or [])
         if kept:
             self.notify(f"Kept {kept} item(s) on this computer", "They aren't in Proton Drive yet.")

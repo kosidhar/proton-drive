@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { defaultControlSocketPath } from '../daemon/controlServer';
 import type { AvailabilityAction } from '../sync/syncEngine';
+import { escapeMarkup, sendDesktopNotification } from '../linux/notifications';
 import { controlSocketDirProblem } from './daemonProbe';
 
 export const DAEMON_NOT_RUNNING_MESSAGE = `The Proton Drive daemon isn't running; start it with "protondrive daemon".`;
@@ -145,10 +146,13 @@ export type Notify = (title: string, body: string) => void;
 export const NOT_RUNNING_TITLE = "Proton Drive isn't running";
 export const NOT_RUNNING_BODY = 'Start Proton Drive, then try again.';
 export const NOT_IN_DRIVE_TITLE = 'Not in Proton Drive';
+export const DRIVE_ITSELF_TITLE = "Can't change the drive itself";
+export const DRIVE_ITSELF_BODY = 'Choose files or folders inside Proton Drive, not the drive itself';
+export const DRIVES_OWN_FILES_TITLE = "Can't change Proton Drive's own files";
 
 const DONE_TITLES = {
     pin: 'Always kept on this device',
-    free: 'Freed up space',
+    free: 'Now online only', // the end state: the reply can't say whether anything changed
     hide: 'Hidden from this computer',
 };
 
@@ -186,6 +190,8 @@ export async function runAvailabilityNotify(
     }
     let code = 0;
     const outside: string[] = [];
+    const driveItself: string[] = [];
+    const ownFiles: string[] = [];
     const failed: Array<{ name: string; message: string }> = [];
     const done: string[] = [];
     let kept = 0;
@@ -198,9 +204,13 @@ export async function runAvailabilityNotify(
             outside.push(name);
             continue;
         }
-        if (relPath === '' || keptByTheDrive(relPath)) {
-            // Dolphin offers the menu on the drive folder itself too; never act on the whole drive from a click
-            outside.push(name);
+        // Dolphin offers the menu on the drive folder itself too; never act on the whole drive from a click
+        if (relPath === '') {
+            driveItself.push(name);
+            continue;
+        }
+        if (keptByTheDrive(relPath)) {
+            ownFiles.push(name);
             continue;
         }
         const result = await requestAvailability(action, relPath, socketPath);
@@ -224,6 +234,14 @@ export async function runAvailabilityNotify(
         notify(NOT_IN_DRIVE_TITLE, `${summarize(outside)} ${outside.length === 1 ? "isn't" : "aren't"} in your Proton Drive folder`);
         code = 1;
     }
+    if (driveItself.length > 0) {
+        notify(DRIVE_ITSELF_TITLE, DRIVE_ITSELF_BODY);
+        code = 1;
+    }
+    if (ownFiles.length > 0) {
+        notify(DRIVES_OWN_FILES_TITLE, `${summarize(ownFiles)} ${ownFiles.length === 1 ? 'is' : 'are'} kept by Proton Drive itself`);
+        code = 1;
+    }
     if (kept > 0) {
         notify(`Kept ${kept} item(s) on this computer`, "They aren't in Proton Drive yet.");
     }
@@ -235,4 +253,65 @@ export async function runAvailabilityNotify(
         notify(DONE_TITLES[action], summarize(done));
     }
     return code;
+}
+
+/** What follows `pin`, `free` or `hide`: the `--notify` flag (before any `--`) and the paths. Everything else, `-x` or a
+ *  file named `--notify` after `--`, is a path. */
+export function parseAvailabilityArgs(rest: string[]): { notify: boolean; targets: string[] } {
+    let notify = false;
+    const targets: string[] = [];
+    let literal = false;
+    for (const arg of rest) {
+        if (!literal && arg === '--') {
+            literal = true;
+        } else if (!literal && arg === '--notify') {
+            notify = true;
+        } else {
+            targets.push(arg);
+        }
+    }
+    return { notify, targets };
+}
+
+/** A notifier for the file managers' menus: prints the message and shows it as a desktop notification. */
+export function desktopNotifier(send: typeof sendDesktopNotification = sendDesktopNotification): Notify {
+    return (title, body) => {
+        console.log(`${title}: ${body}`);
+        send({ title: escapeMarkup(title), body: escapeMarkup(body) });
+    };
+}
+
+export interface AvailabilityCliDeps {
+    /** The sync folder as the running daemon says, or null when it isn't running. */
+    syncDir: () => Promise<string | null>;
+    notify?: Notify;
+    socketPath?: string;
+}
+
+/** `protondrive pin|free|hide|unhide|status <args>`: the exit code. With `--notify` (pin, free, hide) results are desktop notifications. */
+export async function runAvailabilityCli(
+    action: AvailabilityAction | 'status',
+    rest: string[],
+    deps: AvailabilityCliDeps,
+): Promise<number> {
+    const { notify, targets } = parseAvailabilityArgs(rest);
+    const socketPath = deps.socketPath ?? defaultControlSocketPath();
+    if (notify && (action === 'pin' || action === 'free' || action === 'hide')) {
+        const tell = deps.notify ?? desktopNotifier();
+        if (targets.length === 0) {
+            tell('Nothing chosen', `Choose a file or folder to ${action}.`);
+            return 1;
+        }
+        return runAvailabilityNotify(action, targets, await deps.syncDir(), tell, socketPath);
+    }
+    if (targets.length !== 1) {
+        console.error(`Usage: protondrive ${action} <path>`);
+        return 1;
+    }
+    const syncDir = await deps.syncDir();
+    if (syncDir === null) {
+        console.error(DAEMON_NOT_RUNNING_MESSAGE);
+        return 2;
+    }
+    return runAvailabilityCommand(action, targets[0], syncDir, socketPath);
 }
