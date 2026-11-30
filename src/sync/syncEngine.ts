@@ -8930,13 +8930,23 @@ export class ProtonDriveSyncEngine {
         }
 
         const subFoldersToRecurse: Array<{ node: NodeEntity; relPath: string; newlyCreated: boolean }> = [];
-        // New files being downloaded alongside each other, all done before what comes after them in this folder
+        // New files being downloaded alongside each other, all done before what comes after them in this folder, and
+        // before the pass is over, however it ends: none is left running after it. Each one's failure is recorded on its
+        // own; the first that would end the pass (offline, a 5xx, a rate limit: see itemFailed) is kept here, no other
+        // starts after it, and it ends the pass once those going are done.
         const newDownloads: Promise<void>[] = [];
+        let temporaryError: { error: unknown } | null = null;
+        const newDownloadsDone = async (): Promise<void> => {
+            await Promise.allSettled(newDownloads.splice(0));
+            if (temporaryError) {
+                throw temporaryError.error;
+            }
+        };
 
         for (const name of childNames) {
             const stepSettings = this.stateDb.getSettings();
-            if (stepSettings.paused) {
-                await Promise.all(newDownloads); // Those already going finish: none is left running after the pass
+            if (stepSettings.paused || temporaryError) {
+                await newDownloadsDone(); // Those already going finish; a temporary error of one ends the pass
                 return;
             }
             const relPath = prefix ? `${prefix}/${name}` : name;
@@ -8969,19 +8979,29 @@ export class ProtonDriveSyncEngine {
             // nothing about anything else (it only ever adds a file where there was none), so several go at once.
             // Anything else (an edit on either side, a move, a delete, a collision, a folder) waits until everything
             // before it in this folder is done, new files included: it is reached as it was when all went one by one.
+            // Ended while it waited for its turn, it doesn't start: the next pass downloads it.
             if (remoteChild && remoteChild.type !== NodeType.Folder && !localChild && !dbRecord) {
                 newDownloads.push(
-                    this.newDownloadSlots
-                        .run(() => this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since))
-                        .then(
-                            () => this.forgetFailure(relPath),
-                            (error: unknown) => this.itemFailed(relPath, error, failed),
-                        ),
+                    this.newDownloadSlots.run(async () => {
+                        try {
+                            if (temporaryError) {
+                                return;
+                            }
+                            await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
+                            this.forgetFailure(relPath);
+                        } catch (error: unknown) {
+                            try {
+                                this.itemFailed(relPath, error, failed);
+                            } catch (ending: unknown) {
+                                temporaryError ??= { error: ending }; // Kept before its slot is handed on: no other starts
+                            }
+                        }
+                    }),
                 );
                 continue;
             }
 
-            await Promise.all(newDownloads.splice(0));
+            await newDownloadsDone();
             try {
                 await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
             } catch (error: unknown) {
@@ -9008,7 +9028,7 @@ export class ProtonDriveSyncEngine {
             }
         }
 
-        await Promise.all(newDownloads); // Each settles on its own (a failure is recorded as any other)
+        await newDownloadsDone();
 
         for (const sub of subFoldersToRecurse) {
             const nextSettings = this.stateDb.getSettings();

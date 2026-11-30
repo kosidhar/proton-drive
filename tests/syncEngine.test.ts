@@ -17592,11 +17592,23 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(d.calls.downloads.length).toBe(10);
         });
 
-        test('a new file that fails stops none of the others, and leaves neither a file nor a record', async () => {
+        // The files of the folder that are here, and those recorded: every one placed has its record, and none is
+        // recorded without its file
+        const landed = async (d: { local: (rel: string) => string }) => {
+            const here: string[] = [];
+            for (const rel of Object.keys(game)) {
+                if (await stat(d.local(rel)).catch(() => null)) here.push(rel);
+            }
+            const recorded = Object.keys(game).filter((rel) => stateDb.getItemByPath(rel));
+            expect(recorded).toEqual(here);
+            return here;
+        };
+
+        test('a new file refused on its own stops none of the others, and leaves neither a file nor a record', async () => {
             const d = await syncing(game);
             const counting = (d.sdk as any).getFileRevisionDownloader;
             (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
-                if (revision.startsWith(d.uid('Game/f4.dat'))) throw new Error('network down');
+                if (revision.startsWith(d.uid('Game/f4.dat'))) throw new Error('Corrupt block'); // not the connection
                 return counting(revision, ...rest);
             };
             await d.engine.reconcileNow();
@@ -17604,7 +17616,37 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(stateDb.getItemByPath('Game/f4.dat')).toBeFalsy();
             for (const i of [0, 1, 2, 3, 5, 6, 7, 8, 9]) {
                 expect(await readFile(d.local(`Game/f${i}.dat`), 'utf8')).toBe(`content ${i}`);
+                expect(stateDb.getItemByPath(`Game/f${i}.dat`)).toBeTruthy();
             }
+            // The pass went on with the rest, and says what it couldn't sync
+            expect(d.engine.getStatus()).toMatchObject({ state: 'error', lastError: 'Could not sync Game/f4.dat: Corrupt block' });
+        });
+
+        test('a temporary error of one (a rate limit) ends the pass once those going are done: none starts or lands after it', async () => {
+            const d = await syncing(game);
+            const counting = (d.sdk as any).getFileRevisionDownloader;
+            let asked = 0;
+            let afterPass = 0;
+            let passOver = false;
+            (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                asked += 1;
+                if (passOver) afterPass += 1;
+                if (revision.startsWith(d.uid('Game/f1.dat'))) throw new RateLimitedError('Too many requests');
+                await Bun.sleep(20); // still going when f1 fails
+                return counting(revision, ...rest);
+            };
+            await d.engine.reconcileNow();
+            passOver = true;
+            expect(d.engine.getStatus()).toMatchObject({ state: 'error', lastError: 'Too many requests' });
+            expect(d.seen.inFlight).toBe(0);
+            expect(asked).toBe(3); // f0, f1 and f2, at once: none started after the rate limit
+            const atEnd = await landed(d);
+            expect(atEnd).toEqual(['Game/f0.dat', 'Game/f2.dat']);
+            await d.engine.holdForMove({ timeoutMs: 2000 }); // nothing is left running for a hold to wait for
+            d.engine.releaseHold();
+            await Bun.sleep(100);
+            expect(afterPass).toBe(0);
+            expect(await landed(d)).toEqual(atEnd);
         });
 
         test('nothing is still downloading once the pass is over, paused in the middle or not', async () => {
