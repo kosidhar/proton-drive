@@ -8866,19 +8866,15 @@ export class ProtonDriveSyncEngine {
             }
         }
 
-        // Direct children previously tracked in DB under this prefix
-        const allDbItems = this.stateDb.getAllItems();
+        // Direct children previously tracked in DB under this prefix (only those: reading every record for each folder
+        // made a pass over many folders slower with every record)
         const dbChildByName = new Map<string, SyncedItemRecord>();
-        for (const item of allDbItems) {
+        for (const item of this.stateDb.getChildItems(prefix)) {
             if (relPathProblem(item.localRelPath) !== null) {
                 continue; // Never acted on (#536): dropped at the start of the pass
             }
-            const itemDir = path.posix.dirname(item.localRelPath);
-            const expectedDir = prefix || '.';
-            if (itemDir === expectedDir) {
-                if (!matchesIgnorePatterns(item.localRelPath, freshSettings.ignorePatterns)) {
-                    dbChildByName.set(path.posix.basename(item.localRelPath), item);
-                }
+            if (!matchesIgnorePatterns(item.localRelPath, freshSettings.ignorePatterns)) {
+                dbChildByName.set(path.posix.basename(item.localRelPath), item);
             }
         }
 

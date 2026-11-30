@@ -514,6 +514,23 @@ export class SyncStateDatabase {
         return row.n;
     }
 
+    // The records of a folder itself (not the folder's, nothing deeper), sorted by path: a range of the primary key, so a
+    // pass going into each folder doesn't read every record for each one. '' is the top of the drive.
+    getChildItems(folderRelPath: string): SyncedItemRecord[] {
+        if (folderRelPath === '') {
+            return this.db
+                .query("SELECT * FROM synced_items WHERE instr(localRelPath, '/') = 0 ORDER BY localRelPath ASC")
+                .all() as SyncedItemRecord[];
+        }
+        const { $lo, $hi } = selfOrDescendant(folderRelPath);
+        return this.db
+            .query(
+                `SELECT * FROM synced_items WHERE localRelPath >= $lo AND localRelPath < $hi
+                 AND instr(substr(localRelPath, length($lo) + 1), '/') = 0 ORDER BY localRelPath ASC`,
+            )
+            .all({ $lo, $hi }) as SyncedItemRecord[];
+    }
+
     // The record at a path and every record under it.
     getItemsUnder(localRelPath: string): SyncedItemRecord[] {
         return this.db
