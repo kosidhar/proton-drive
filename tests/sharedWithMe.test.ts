@@ -519,6 +519,38 @@ describe('shared with me: download', () => {
         }
     });
 
+    // #494: non-finite (or negative) sizes are refused before touching bytesToCome so the reserve can never become NaN
+    test('non-finite or negative file sizes are refused and never poison the disk-reserve total (#494)', async () => {
+        for (const activeRevision of [
+            { claimedSize: Number.NaN },
+            { storageSize: Number.NaN },
+            { claimedSize: Number.POSITIVE_INFINITY },
+            { storageSize: Number.NEGATIVE_INFINITY },
+            { claimedSize: -1 },
+            { storageSize: -5 },
+        ]) {
+            const dir = tmp();
+            const { service, fetched, logs } = make({
+                downloads: dir,
+                free: LOCAL_RESERVE_BYTES + 100,
+                nodes: [
+                    file('bad', 'bad.bin', { activeRevision }),
+                    file('big', 'big.bin', { activeRevision: { claimedSize: 101, storageSize: 101 } }),
+                ],
+            });
+            const err = await service.download('bad').catch((e) => e);
+            expect(err).toBeInstanceOf(ShareError);
+            expect(err.message).toBe("Proton Drive didn't give a valid size for this file");
+            expect(fetched).toEqual([]);
+            expect(await readdir(dir)).toEqual([]);
+            expect(logs).toEqual([]);
+            // A subsequent download that exceeds the reserve is still refused (bytesToCome was not poisoned)
+            const nextErr = await service.download('big').catch((e) => e);
+            expect(nextErr).toBeInstanceOf(ShareError);
+            expect(nextErr.message).toBe("There isn't enough free space on this computer to download this file");
+        }
+    });
+
     test('downloads at once count against the reserve together, and a download gives its bytes back when it ends', async () => {
         const dir = tmp();
         let release!: () => void;

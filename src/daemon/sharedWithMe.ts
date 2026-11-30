@@ -360,9 +360,15 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
             if (kindOf(node) !== 'file') throw new ShareError('Only files can be downloaded: open this one on drive.proton.me');
             const name = nameOf(node.name);
             // The claimed size is the sender's word, and the stored one a little over the file's: the larger counts.
-            // Only the active revision's, which is what is downloaded (totalStorageSize counts every revision)
+            // Only the active revision's, which is what is downloaded (totalStorageSize counts every revision).
+            // Non-finite or negative sizes are refused before they can poison bytesToCome (#494).
             const revision = node.activeRevision;
-            const size = Math.max(revision?.claimedSize ?? 0, revision?.storageSize ?? 0);
+            const claimedSize = revision?.claimedSize ?? 0;
+            const storageSize = revision?.storageSize ?? 0;
+            if (!Number.isFinite(claimedSize) || !Number.isFinite(storageSize) || claimedSize < 0 || storageSize < 0) {
+                throw new ShareError("Proton Drive didn't give a valid size for this file");
+            }
+            const size = Math.max(claimedSize, storageSize);
 
             let dir: string;
             try {
@@ -371,7 +377,8 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
                 await sweepTemps(dir);
                 // The other downloads under way count in full, as if none of them were written yet: once they have
                 // begun, a little too much is counted, never too little
-                if (size > (await deps.freeBytes(dir)) - LOCAL_RESERVE_BYTES - bytesToCome) {
+                const free = await deps.freeBytes(dir);
+                if (!Number.isFinite(free) || size > free - LOCAL_RESERVE_BYTES - bytesToCome) {
                     throw new ShareError("There isn't enough free space on this computer to download this file");
                 }
             } catch (e) {
