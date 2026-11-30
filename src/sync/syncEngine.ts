@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, renameSync, type Stats, statSync, utimesSync } from 'node:fs';
+import { type Dirent, lstatSync, readdirSync, renameSync, type Stats, statSync, utimesSync } from 'node:fs';
 import { lstat, mkdir, readdir, rm, rmdir, statfs, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -290,6 +290,20 @@ function isFolderAt(dir: string): boolean {
     } catch {
         return false;
     }
+}
+
+// Whether an entry of a folder's listing is a symbolic link, by the type the listing gives; one it gives no type for (as
+// some disks do) is looked at on its own
+function isSymlinkEntry(folder: string, entry: Dirent): boolean {
+    const typeKnown =
+        entry.isFile() ||
+        entry.isDirectory() ||
+        entry.isSymbolicLink() ||
+        entry.isFIFO() ||
+        entry.isSocket() ||
+        entry.isBlockDevice() ||
+        entry.isCharacterDevice();
+    return typeKnown ? entry.isSymbolicLink() : lstatSync(path.join(folder, entry.name), { throwIfNoEntry: false })?.isSymbolicLink() === true;
 }
 
 // Whether an item (a path relative to a folder that is there) is in it; a link counts as there. Any failure to look
@@ -827,19 +841,7 @@ export class ProtonDriveSyncEngine {
                     const folder = localPathIn(root, folderRel);
                     names = new Set();
                     for (const entry of readdirSync(folder, { withFileTypes: true })) {
-                        const typeKnown =
-                            entry.isFile() ||
-                            entry.isDirectory() ||
-                            entry.isSymbolicLink() ||
-                            entry.isFIFO() ||
-                            entry.isSocket() ||
-                            entry.isBlockDevice() ||
-                            entry.isCharacterDevice();
-                        // A disk whose listing gives no type: the entry is looked at on its own
-                        const isLink = typeKnown
-                            ? entry.isSymbolicLink()
-                            : lstatSync(path.join(folder, entry.name), { throwIfNoEntry: false })?.isSymbolicLink() === true;
-                        if (isLink) {
+                        if (isSymlinkEntry(folder, entry)) {
                             names.add(entry.name);
                         }
                     }
@@ -5391,8 +5393,9 @@ export class ProtonDriveSyncEngine {
     // What the file manager shows on a folder and each of its children, in a fixed number of queries (see
     // AvailabilityPolicy.childStates): the availability, and a transfer under way, an error or a conflict at the item or
     // anywhere below it, as recorded. A child that is a local item matching an ignore pattern gets null (no emblem); one not in Proton
-    // Drive yet is waiting to upload (syncing). Hidden items are left out, as the drive leaves them out. Null when the
-    // path isn't a folder of the drive, or while the files are moving.
+    // Drive yet is waiting to upload (syncing). Hidden items are left out, as the drive leaves them out. A symbolic link
+    // gets null too, whatever Proton Drive has at its name: it isn't synced (#540, #586). Null when the path isn't a
+    // folder of the drive, or is a link or under one, or while the files are moving.
     itemStates(relPath: string): FolderStates | null {
         let rel: string;
         try {
@@ -5407,7 +5410,16 @@ export class ProtonDriveSyncEngine {
         if (rel !== '' && (matchesIgnorePatterns(rel, ignorePatterns) || this.policy.hiddenBy(rel) !== null)) {
             return null;
         }
-        const localNames = this.localChildNames(rel);
+        try {
+            if (this.symlinkIn(rel) !== null) {
+                return null;
+            }
+        } catch {
+            return null;
+        }
+        const local = this.localChildren(rel);
+        const localNames = local?.names ?? null;
+        const links = local?.links ?? new Set<string>();
         const folder = this.liveIndexEntry(rel);
         if (!folder || folder.type !== 'folder') {
             // A folder made here and not uploaded yet: everything in it waits to upload, but what was cut short (#300)
@@ -5440,7 +5452,8 @@ export class ProtonDriveSyncEngine {
             ) {
                 continue;
             }
-            children[child.name] = { availability: state, transfer: transfers.get(child.name) ?? null };
+            // A link here at its name isn't that item, however Proton Drive's is kept: no state (#586)
+            children[child.name] = links.has(child.name) ? null : { availability: state, transfer: transfers.get(child.name) ?? null };
         }
         for (const name of localNames ?? []) {
             if (!(name in children) && !availability.has(name)) {
@@ -5598,11 +5611,28 @@ export class ProtonDriveSyncEngine {
 
     // The names in a folder of the local root (engine temp files left out), or null when it isn't a folder here
     private localChildNames(rel: string): string[] | null {
+        return this.localChildren(rel)?.names ?? null;
+    }
+
+    // The same, with which of them are symbolic links
+    private localChildren(rel: string): { names: string[]; links: Set<string> } | null {
         try {
             if (this.symlinkIn(rel) !== null) {
                 return null;
             }
-            return readdirSync(this.localPath(rel)).filter((name) => !isEngineTempName(name));
+            const folder = this.localPath(rel);
+            const names: string[] = [];
+            const links = new Set<string>();
+            for (const entry of readdirSync(folder, { withFileTypes: true })) {
+                if (isEngineTempName(entry.name)) {
+                    continue;
+                }
+                names.push(entry.name);
+                if (isSymlinkEntry(folder, entry)) {
+                    links.add(entry.name);
+                }
+            }
+            return { names, links };
         } catch {
             return null;
         }

@@ -4,7 +4,7 @@
 // copies. The first time the engine sees a link at a recorded path, or above one, it drops those records and touches
 // nothing else: what Proton Drive has there is then new to this computer, and nothing of it is trashed.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { lstatSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, renameSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -121,43 +121,46 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
 
             const cloudItems = ['Shared/Sub', 'Shared/Sub/a.txt', 'Shared/Sub/b.txt', 'Shared/Sub/c.txt', 'Shared/note.txt'];
 
-            test('a pass and a change through the link upload nothing, drop its records, and change nothing anywhere', async () => {
-                const d = await upgrade({ pinned: false });
-                await writeFile(path.join(d.target, 'a.txt'), 'edited through the link');
-                const disk = snapshot(tempDir);
+            for (const pinned of [false, true]) {
+                test(`a pass and a change through the link upload nothing, drop its records, change nothing anywhere, and the links show no state${pinned ? ' (the whole drive kept here)' : ''}`, async () => {
+                    const d = await upgrade({ pinned });
+                    await writeFile(path.join(d.target, 'a.txt'), 'edited through the link');
+                    const disk = snapshot(tempDir);
 
-                // The edit reported first, then a pass, then the edit again
-                await d.handleLocal('Shared/Sub/a.txt');
-                await d.handleLocal('Shared/Sub');
-                await d.handleLocal('Shared/note.txt');
-                await d.engine.reconcileNow();
-                await d.handleLocal('Shared/Sub/a.txt');
+                    // The edit reported first, then a pass, then the edit again
+                    await d.handleLocal('Shared/Sub/a.txt');
+                    await d.handleLocal('Shared/Sub');
+                    await d.handleLocal('Shared/note.txt');
+                    await d.engine.reconcileNow();
+                    await d.handleLocal('Shared/Sub/a.txt');
 
-                expect(d.calls.uploads).toEqual([]);
-                expect(d.calls.trashed).toEqual([]);
-                expect(cloudItems.filter((rel) => !d.cloudHas(rel))).toEqual([]);
-                expect(snapshot(tempDir)).toEqual(disk);
-                // The records at and under the links are gone; the others stay
-                expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
-                expect(stateDb.getItemByPath('Shared/note.txt')).toBeNull();
-                expect(stateDb.getItemByPath('Shared')).not.toBeNull();
-                expect(stateDb.getItemByPath('Shared/keep.txt')).not.toBeNull();
-                // Nothing reads as synced any more: what Proton Drive has there isn't on this computer
-                const shared = d.engine.itemStates('Shared')!;
-                expect(shared.children.Sub).toEqual({ availability: 'online-only', transfer: null });
-                expect(shared.children['note.txt']).toEqual({ availability: 'online-only', transfer: null });
-                expect(shared.children['keep.txt']).toEqual({ availability: 'downloaded', transfer: null });
-                expect(d.engine.itemStates('Shared/Sub')!.children['a.txt']).toEqual({ availability: 'online-only', transfer: null });
-                // Said once per link, in the log and in Activity
-                for (const link of ['Shared/Sub', 'Shared/note.txt']) {
-                    const said = d.warnings.filter((w) => w.includes(`"${link}"`) && w.includes('records'));
-                    expect([link, said.length]).toEqual([link, 1]);
-                    const activity = stateDb.listActivity(50).filter((a) => a.localRelPath === link && a.details.includes('symbolic link'));
-                    expect([link, activity.length]).toEqual([link, 1]);
-                    expect(activity[0]!.details).toContain('stays in Proton Drive as it is');
-                }
-                await d.engine.stop();
-            });
+                    expect(d.calls.uploads).toEqual([]);
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(cloudItems.filter((rel) => !d.cloudHas(rel))).toEqual([]);
+                    expect(snapshot(tempDir)).toEqual(disk);
+                    // The records at and under the links are gone; the others stay
+                    expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
+                    expect(stateDb.getItemByPath('Shared/note.txt')).toBeNull();
+                    expect(stateDb.getItemByPath('Shared')).not.toBeNull();
+                    expect(stateDb.getItemByPath('Shared/keep.txt')).not.toBeNull();
+                    // Nothing reads as synced any more: a link, and what is under it, get no state (no emblem, no actions), even
+                    // where the whole drive is kept here (#586)
+                    const shared = d.engine.itemStates('Shared')!;
+                    expect(shared.children.Sub).toBeNull();
+                    expect(shared.children['note.txt']).toBeNull();
+                    expect(shared.children['keep.txt']).toEqual({ availability: pinned ? 'pinned' : 'downloaded', transfer: null });
+                    expect(d.engine.itemStates('Shared/Sub')).toBeNull();
+                    // Said once per link, in the log and in Activity
+                    for (const link of ['Shared/Sub', 'Shared/note.txt']) {
+                        const said = d.warnings.filter((w) => w.includes(`"${link}"`) && w.includes('records'));
+                        expect([link, said.length]).toEqual([link, 1]);
+                        const activity = stateDb.listActivity(50).filter((a) => a.localRelPath === link && a.details.includes('symbolic link'));
+                        expect([link, activity.length]).toEqual([link, 1]);
+                        expect(activity[0]!.details).toContain('stays in Proton Drive as it is');
+                    }
+                    await d.engine.stop();
+                });
+            }
 
             test('a link above recorded items, with no record of its own, has their records dropped at start', async () => {
                 let signedIn = false;
@@ -267,6 +270,72 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 expect(d.calls.trashed).toEqual([]);
                 expect(cloudItems.filter((rel) => !d.cloudHas(rel))).toEqual([]);
                 expect(await readFile(path.join(d.target, 'a.txt'), 'utf8')).toBe('cloud a.txt');
+                expect(await readFile(d.noteTarget, 'utf8')).toBe('note');
+                await d.engine.stop();
+            });
+
+            // Real files back where the links are, synced, as the engine first sees them: it has looked for links already
+            const putBack = async (d: Awaited<ReturnType<typeof upgrade>>) => {
+                await rm(d.local('Shared/Sub'));
+                await rename(d.target, d.local('Shared/Sub'));
+                await rm(d.local('Shared/note.txt'));
+                await rename(d.noteTarget, d.local('Shared/note.txt'));
+                await d.engine.reconcileNow();
+                expect(stateDb.getItemsUnder('Shared/Sub').length).toBe(4);
+                expect(stateDb.getItemByPath('Shared/note.txt')).not.toBeNull();
+            };
+
+            test('a delete that reaches the cloud trash once its folder has become a link trashes nothing', async () => {
+                const d = await upgrade({ pinned: layout === 'plain' });
+                await putBack(d);
+                // a.txt deleted here; while Proton Drive is asked about it, its folder is moved out and linked back
+                const aUid = stateDb.getItemByPath('Shared/Sub/a.txt')!.nodeUid;
+                await rm(d.local('Shared/Sub/a.txt'));
+                const sdk = d.sdk as unknown as { getNode(uid: string): Promise<unknown> };
+                const getNode = sdk.getNode;
+                let linked = false;
+                sdk.getNode = async (uid: string) => {
+                    if (uid === aUid && !linked) {
+                        linked = true;
+                        renameSync(d.local('Shared/Sub'), d.target);
+                        symlinkSync(d.target, d.local('Shared/Sub'));
+                    }
+                    return getNode(uid);
+                };
+
+                await d.handleLocal('Shared/Sub/a.txt');
+
+                expect(linked).toBe(true);
+                expect(d.calls.trashed).toEqual([]);
+                expect(d.cloudHas('Shared/Sub/a.txt')).toBe(true);
+                expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
+                expect(lstatSync(d.local('Shared/Sub')).isSymbolicLink()).toBe(true);
+                await d.engine.stop();
+            });
+
+            test('a cloud move followed from a path that is now a link drops its record, so removing the link trashes nothing', async () => {
+                const d = await upgrade({ pinned: false });
+                d.add('Dest'); // an empty folder in Proton Drive, online only here
+                await putBack(d);
+                expect(d.engine.remoteIndex.getByPath('Dest')).not.toBeNull();
+                // note.txt replaced here by a link to it (its report not handled yet), and moved to Dest in Proton Drive
+                const noteUid = stateDb.getItemByPath('Shared/note.txt')!.nodeUid;
+                await rename(d.local('Shared/note.txt'), d.noteTarget);
+                await symlink(d.noteTarget, d.local('Shared/note.txt'));
+                const note = d.nodes.get(noteUid)!;
+                d.nodes.set(noteUid, { ...note, parentUid: d.engine.remoteIndex.getByPath('Dest')!.uid });
+
+                // Kept here: Dest comes down, and its note.txt, recorded at the link, is a cloud move to follow
+                await d.engine.setAvailability('Dest', 'pin');
+                expect(stateDb.getItemByPath('Shared/note.txt')).toBeNull();
+                expect(await readFile(d.local('Dest/note.txt'), 'utf8')).toBe('note');
+
+                await rm(d.local('Shared/note.txt'));
+                await d.handleLocal('Shared/note.txt');
+                await d.engine.reconcileNow();
+
+                expect(d.calls.trashed).toEqual([]);
+                expect(d.cloudHas('Dest/note.txt')).toBe(true);
                 expect(await readFile(d.noteTarget, 'utf8')).toBe('note');
                 await d.engine.stop();
             });
