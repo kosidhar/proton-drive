@@ -8979,12 +8979,17 @@ export class ProtonDriveSyncEngine {
             // nothing about anything else (it only ever adds a file where there was none), so several go at once.
             // Anything else (an edit on either side, a move, a delete, a collision, a folder) waits until everything
             // before it in this folder is done, new files included: it is reached as it was when all went one by one.
-            // Ended while it waited for its turn, it doesn't start: the next pass downloads it.
+            // The pass goes on once this one has its turn, not before: only one at a time waits for a slot, so a pause, a
+            // hold for a move or a pin's own downloads wait for those going, not for the whole folder. Paused, held or
+            // ended while it waited, it doesn't start: the next pass downloads it.
             if (remoteChild && remoteChild.type !== NodeType.Folder && !localChild && !dbRecord) {
+                let turn!: () => void;
+                const started = new Promise<void>((resolve) => (turn = resolve));
                 newDownloads.push(
                     this.newDownloadSlots.run(async () => {
+                        turn();
                         try {
-                            if (temporaryError) {
+                            if (temporaryError || this.holding() || this.stateDb.getSettings().paused) {
                                 return;
                             }
                             await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
@@ -8998,6 +9003,7 @@ export class ProtonDriveSyncEngine {
                         }
                     }),
                 );
+                await started;
                 continue;
             }
 

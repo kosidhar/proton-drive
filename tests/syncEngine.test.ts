@@ -17649,22 +17649,95 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(await landed(d)).toEqual(atEnd);
         });
 
-        test('nothing is still downloading once the pass is over, paused in the middle or not', async () => {
+        test('paused while its new files download: those going finish, no other starts, none runs after the pass', async () => {
             const d = await syncing(game);
             let release!: () => void;
             const gate = new Promise<void>((resolve) => (release = resolve));
             const counting = (d.sdk as any).getFileRevisionDownloader;
+            let asked = 0;
             (d.sdk as any).getFileRevisionDownloader = async (...args: unknown[]) => {
+                asked += 1;
                 await gate;
                 return counting(...args);
             };
             const pass = d.engine.reconcileNow();
-            await Bun.sleep(20);
+            while (asked < 3) await Bun.sleep(1); // the limit's worth going, the rest waiting for their turn
             stateDb.updateSettings({ paused: true, pausedUntil: null });
+            const going = asked;
             release();
             await pass;
+            expect(going).toBe(3);
+            expect(asked).toBe(going); // none started once paused
             expect(d.seen.inFlight).toBe(0);
+            const atEnd = await landed(d);
+            expect(atEnd.length).toBe(going);
+            await Bun.sleep(50);
+            expect(asked).toBe(going);
+            expect(await landed(d)).toEqual(atEnd);
             stateDb.updateSettings({ paused: false, pausedUntil: null });
+        });
+
+        test('a hold for a move while its new files download is back once none is downloading, and none starts', async () => {
+            const d = await syncing(game);
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => (release = resolve));
+            const counting = (d.sdk as any).getFileRevisionDownloader;
+            let asked = 0;
+            (d.sdk as any).getFileRevisionDownloader = async (...args: unknown[]) => {
+                asked += 1;
+                await gate;
+                return counting(...args);
+            };
+            const pass = d.engine.reconcileNow();
+            while (asked < 3) await Bun.sleep(1);
+            const going = asked;
+            const hold = d.engine.holdForMove({ timeoutMs: 2000 });
+            release();
+            await hold;
+            const held = { inFlight: d.seen.inFlight, landed: await landed(d) };
+            await pass;
+            await Bun.sleep(50);
+            expect(going).toBe(3);
+            expect(held.inFlight).toBe(0);
+            expect(asked).toBe(going); // those going finished; none started once held
+            expect(held.landed.length).toBe(going);
+            expect(await landed(d)).toEqual(held.landed);
+            d.engine.releaseHold();
+        });
+
+        test('a pin while a pass downloads a folder of new files waits for those going, not for the whole folder', async () => {
+            const d = await syncing({}, 2);
+            const many = Array.from({ length: 20 }, (_, i) => `Game/f${String(i).padStart(2, '0')}.dat`);
+            for (const rel of many) d.add(rel, rel);
+            d.add('Other/x.dat', 'x');
+            d.engine.availability.setPin(d.root.uid, null, false);
+            d.engine.availability.setPin(d.uid('Game'), 'pinned', false); // the pass downloads Game; Other is online-only
+            const counting = (d.sdk as any).getFileRevisionDownloader;
+            let gameAsked = 0;
+            let gameAskedBeforeOther = -1;
+            let entered!: () => void;
+            const inside = new Promise<void>((resolve) => (entered = resolve));
+            (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                if (revision.startsWith(d.uid('Other/x.dat'))) {
+                    gameAskedBeforeOther = gameAsked;
+                } else {
+                    gameAsked += 1;
+                    entered();
+                    await Bun.sleep(40); // long enough for the pin to come in while the first ones go
+                }
+                return counting(revision, ...rest);
+            };
+            const pass = d.engine.reconcileNow();
+            await inside;
+            await d.engine.setAvailability('Other', 'pin');
+            await pass;
+            expect(gameAskedBeforeOther).toBeGreaterThan(0);
+            // The 2 going and the one of the pass's waiting for its turn (one to spare): not the whole folder's 20
+            expect(gameAskedBeforeOther).toBeLessThanOrEqual(4);
+            for (const rel of [...many, 'Other/x.dat']) {
+                expect(await stat(d.local(rel)).catch(() => null)).toBeTruthy();
+                expect(stateDb.getItemByPath(rel)).toBeTruthy();
+            }
         });
 
         test('a new file deleted in Proton Drive while its folder downloads is neither here nor recorded', async () => {
