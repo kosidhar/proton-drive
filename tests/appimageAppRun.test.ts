@@ -425,7 +425,7 @@ describe('AppImage AppRun', () => {
         expect(existsSync(extPath(env, NEMO))).toBe(true);
     });
 
-    test('(k3) installing a package later takes back what the AppImage wrote, and only that', () => {
+    test('(k3) installing a system package later takes back what the AppImage wrote, and only that', () => {
         const env = fakeAppDir();
         withBindings(env, 'nautilus');
         run(env, [], { APPIMAGE: appImage() });
@@ -433,13 +433,100 @@ describe('AppImage AppRun', () => {
         // a file of the user's, in the same folder
         const keep = extPath(env, 'nautilus-python/extensions/mine.py');
         writeFileSync(keep, 'mine');
-        withPackage(env, 'userbin');
+        withPackage(env, 'bin');
         run(env, [], { APPIMAGE: appImage() });
         expect(existsSync(kioPath(env))).toBe(false);
         expect(existsSync(extPath(env, NAUTILUS))).toBe(false);
         expect(existsSync(recordPath(env))).toBe(false);
         expect(existsSync(path.join(env.data, 'icons/hicolor/scalable/emblems/emblem-protondrive-pinned.svg'))).toBe(false);
         expect(readFileSync(keep, 'utf8')).toBe('mine');
+    });
+
+    test("(k4) a crafted record never makes the cleanup remove anything but the AppImage's own copies", () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus');
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        const outside = path.join(tmp(), 'victim');
+        writeFileSync(outside, 'v');
+        const mine = path.join(env.data, 'applications/mine.desktop');
+        writeFileSync(mine, 'm');
+        const traversal = `${env.data}/../${path.basename(path.dirname(outside))}/victim`;
+        writeFileSync(
+            recordPath(env),
+            [ai, traversal, outside, mine, `${env.data}/../../../etc/hostname`].join('\n') + '\n',
+        );
+        withPackage(env, 'bin');
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(outside, 'utf8')).toBe('v');
+        expect(readFileSync(mine, 'utf8')).toBe('m');
+        // the AppImage's own unchanged copies are still taken back
+        expect(existsSync(extPath(env, NAUTILUS))).toBe(false);
+        expect(existsSync(kioPath(env))).toBe(false);
+    });
+
+    test('(k5) a --user install over the AppImage keeps its files, and the AppImage leaves them', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus');
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        // install.sh --user: same paths, written in place, and the binary appears
+        const userExt = readFileSync(path.join(env.appDir, 'usr/share', NAUTILUS), 'utf8');
+        writeFileSync(extPath(env, NAUTILUS), userExt);
+        writeFileSync(kioPath(env), '[Desktop Entry]\nType=Service\nExec=protondrive sync\n', { mode: 0o755 });
+        withPackage(env, 'userbin');
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(extPath(env, NAUTILUS), 'utf8')).toBe(userExt);
+        expect(readFileSync(kioPath(env), 'utf8')).toContain('Exec=protondrive sync');
+        expect(
+            existsSync(path.join(env.data, 'icons/hicolor/scalable/emblems/emblem-protondrive-pinned.svg')),
+        ).toBe(true);
+    });
+
+    test('(k6) a symlinked path is not followed by the cleanup', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nautilus');
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        // the extensions folder becomes a link to a folder with an identical file
+        const real = path.join(tmp(), 'elsewhere');
+        mkdirSync(real);
+        copyFileSync(extPath(env, NAUTILUS), path.join(real, path.basename(NAUTILUS)));
+        rmSync(path.dirname(extPath(env, NAUTILUS)), { recursive: true });
+        symlinkSync(real, path.dirname(extPath(env, NAUTILUS)));
+        withPackage(env, 'bin');
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(path.join(real, path.basename(NAUTILUS)))).toBe(true);
+    });
+
+    test('(k7) a copy that no longer matches the AppImage (edited, or another version) is kept', () => {
+        const env = fakeAppDir();
+        withBindings(env, 'nemo');
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        writeFileSync(extPath(env, NEMO), "# somebody else's\n");
+        withPackage(env, 'bin');
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(extPath(env, NEMO), 'utf8')).toBe("# somebody else's\n");
+    });
+
+    test("(q) every Exec of the AppImage's Dolphin menu runs the AppImage", () => {
+        const env = fakeAppDir();
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        const execs = readFileSync(kioPath(env), 'utf8')
+            .split('\n')
+            .filter((l) => l.startsWith('Exec='));
+        expect(execs.length).toBeGreaterThan(0);
+        for (const l of execs) expect(l.startsWith(`Exec="${escaped(ai)}" `)).toBe(true);
+    });
+
+    test('(q2) a menu with an Exec that cannot be pointed at the AppImage is not written', () => {
+        const env = fakeAppDir();
+        const menu = path.join(env.appDir, 'usr/share', KIO);
+        writeFileSync(menu, readFileSync(menu, 'utf8') + '\n[Desktop Action Odd]\nName=Odd\nExec=protondrive\n');
+        run(env, [], { APPIMAGE: appImage() });
+        expect(existsSync(kioPath(env))).toBe(false);
     });
 
     test('(l) a file the AppImage did not write is never overwritten, even when it is a link', () => {

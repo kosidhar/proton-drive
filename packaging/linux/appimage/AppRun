@@ -20,22 +20,46 @@ integrate_file_managers() {
   host="${PROTONDRIVE_HOST_ROOT:-}" # a test hook: a fake root for the host's /usr
   kio=kio/servicemenus/protondrive.desktop
   km="$data/$kio"
-  other=
-  for b in "$HOME/.local/bin/protondrive" "$host/usr/bin/protondrive" "$host/usr/local/bin/protondrive"; do
-    [ -e "$b" ] && other=1
+  # `install.sh --user` writes these very paths, so with its binary here they are left as they are.
+  # A system package has its own copies, so ours are taken back.
+  user_install=
+  system_install=
+  [ -e "$HOME/.local/bin/protondrive" ] && user_install=1
+  for b in "$host/usr/bin/protondrive" "$host/usr/local/bin/protondrive"; do
+    [ -e "$b" ] && system_install=1
   done
 
   owns() { [ -f "$rec" ] && sed 1d "$rec" | grep -qxF -- "$1"; }
   ours_km() { [ -f "$km" ] && [ ! -L "$km" ] && grep -qx 'X-Kosidhar-AppImage=true' "$km"; }
   mine="$(sed 1d "$rec" 2>/dev/null)"
 
-  if [ -n "$other" ]; then
-    # Another install is here: take back what an earlier run wrote.
-    printf '%s\n' "$mine" | while IFS= read -r f; do
-      case "$f" in "$data"/*) [ -n "$f" ] && rm -f "$f" ;; esac
+  # The record is only a hint: a file is taken back only if it is a path this AppImage writes, with no
+  # symlink from the data folder down to it, and its content is still the AppImage's own copy.
+  take_back() { # file, the AppImage's copy
+    q="$1"
+    while [ "$q" != "$data" ] && [ -n "$q" ] && [ "$q" != / ]; do
+      [ -L "$q" ] && return 0
+      q="${q%/*}"
     done
-    ours_km && rm -f "$km"
-    rm -f "$rec"
+    if [ -n "$2" ]; then
+      [ -f "$1" ] && cmp -s "$2" "$1" && rm -f "$1"
+    else # the Dolphin menu: ours by its marker
+      [ -f "$1" ] && grep -qx 'X-Kosidhar-AppImage=true' "$1" && rm -f "$1"
+    fi
+    return 0
+  }
+
+  [ -n "$user_install" ] && return 0
+  if [ -n "$system_install" ]; then
+    n=nautilus-python/extensions/kosidhar_protondrive_nautilus.py
+    take_back "$data/$n" "$share/$n"
+    n=nemo-python/extensions/proton_drive_nemo.py
+    take_back "$data/$n" "$share/$n"
+    for e in "$share"/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg; do
+      [ -f "$e" ] && take_back "$data/icons/hicolor/scalable/emblems/${e##*/}" "$e"
+    done
+    take_back "$km" ""
+    [ -L "$rec" ] || rm -f "$rec"
     return 0
   fi
 
@@ -71,15 +95,18 @@ $1"; }
   # Dolphin: the packaged menu with its commands pointing at this AppImage. TryExec hides it once
   # the AppImage is gone. Plasma 6 shows a user's service menu only when it is executable.
   if ! packaged "$kio" && [ ! -L "$km" ] && { [ ! -e "$km" ] || ours_km; }; then
+    bad=
     if mkdir -p "${km%/*}" && {
       while IFS= read -r line; do
         case "$line" in
           Type=Service) printf 'Type=Service\nTryExec=%s\nX-Kosidhar-AppImage=true\n' "$t" ;;
           'Exec=protondrive-gui '*) printf 'Exec="%s" %s\n' "$q" "${line#Exec=protondrive-gui }" ;;
           'Exec=protondrive '*) printf 'Exec="%s" %s\n' "$q" "${line#Exec=protondrive }" ;;
+          Exec=*) bad=1 ;; # a command we can't point at the AppImage: refuse the whole menu
           *) printf '%s\n' "$line" ;;
         esac
       done < "$share/$kio"
+      [ -z "$bad" ]
     } > "$km.$$"; then
       if cmp -s "$km.$$" "$km"; then
         rm -f "$km.$$"
