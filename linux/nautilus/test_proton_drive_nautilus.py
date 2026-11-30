@@ -9,7 +9,9 @@ import inspect
 import json
 import os
 import socket
+import shutil
 import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -961,6 +963,99 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(len(downs), 4)
         # A stream that gave events starts the waits over at 1 s; failures in a row make them grow
         self.assertEqual(sleeps, [1, 2, 4])
+
+
+class AppImageTest(unittest.TestCase):
+    """The AppImage's runs record where it is (#554): the extension finds it there, and does nothing once it is gone."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.data = os.path.join(self.dir, "data")
+        os.makedirs(os.path.join(self.data, "proton-drive-ubuntu"))
+        self.record = os.path.join(self.data, "proton-drive-ubuntu", "appimage")
+        env = mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.data})
+        env.start()
+        self.addCleanup(env.stop)
+        self.image = os.path.join(self.dir, "My Apps", 'proton "q".AppImage')
+        os.makedirs(os.path.dirname(self.image))
+        with open(self.image, "w") as f:
+            f.write("x")
+        os.chmod(self.image, 0o755)
+
+    def record_it(self, path=None):
+        with open(self.record, "w") as f:
+            f.write((path or self.image) + "\n" + self.data + "/something/we/wrote\n")
+
+    def installed(self, yes):
+        patcher = mock.patch.object(ext, "_installed_elsewhere", return_value=yes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_without_a_record_nothing_is_found_and_nothing_is_gone(self):
+        self.installed(False)
+        self.assertIsNone(ext.recorded_appimage())
+        self.assertFalse(ext.appimage_gone())
+        self.assertEqual(ext.launch_candidates("protondrive-gui")[-1], ["protondrive-gui"])
+
+    def test_the_recorded_appimage_is_found_and_tried_after_the_package_places(self):
+        self.record_it()
+        self.assertEqual(ext.recorded_appimage(), self.image)
+        self.assertFalse(ext.appimage_gone())
+        self.assertEqual(ext.launch_candidates("protondrive-gui")[-1], [self.image])
+        self.assertEqual(len(ext.launch_candidates("protondrive-gui")), 4)
+
+    def test_a_record_of_a_missing_or_unrunnable_file_is_ignored(self):
+        self.installed(False)
+        self.record_it(os.path.join(self.dir, "deleted.AppImage"))
+        self.assertIsNone(ext.recorded_appimage())
+        self.assertEqual(len(ext.launch_candidates("protondrive-gui")), 3)
+        self.assertTrue(ext.appimage_gone())
+        self.record_it()
+        os.chmod(self.image, 0o644)
+        self.assertIsNone(ext.recorded_appimage())
+        self.record_it("relative.AppImage")
+        self.assertIsNone(ext.recorded_appimage())
+
+    def test_a_package_install_keeps_the_extension_working_when_the_appimage_is_gone(self):
+        self.record_it(os.path.join(self.dir, "deleted.AppImage"))
+        self.installed(True)
+        self.assertFalse(ext.appimage_gone())
+
+    def test_share_launches_the_appimage_when_no_package_is_installed(self):
+        self.record_it()
+        tried = []
+
+        def spawn(argv):
+            tried.append(argv)
+            if argv[0] != self.image:
+                raise FileNotFoundError(2, "No such file")
+
+        h = Harness()
+        with mock.patch.object(ext, "_spawn_detached", spawn):
+            h.files.share("/x/y z")
+        self.assertEqual(tried[-1], [self.image, "--share", "/x/y z"])
+        self.assertEqual(h.notes, [])
+
+    def test_with_the_appimage_gone_there_is_no_menu_and_no_emblem(self):
+        self.installed(False)
+        self.record_it(os.path.join(self.dir, "deleted.AppImage"))
+        h = Harness({}, root=ROOT)
+        menu = types.SimpleNamespace(files=h.files)
+        f = FakeFile(f"{ROOT}/Docs/a.txt")
+        self.assertEqual(ext.ProtonDriveNautilusExtension.get_file_items(menu, [f]), [])
+        before = list(h.requests)
+        ext.ProtonDriveNautilusExtension.update_file_info_full(menu, None, None, None, f)
+        self.assertEqual(f.emblems, [])
+        self.assertEqual(h.requests, before)
+
+    def test_with_the_appimage_gone_the_extension_does_not_even_start(self):
+        self.installed(False)
+        self.record_it(os.path.join(self.dir, "deleted.AppImage"))
+        with mock.patch.object(ext, "threading") as threading_, mock.patch.object(ext, "GilPump"):
+            provider = ext.ProtonDriveNautilusExtension()
+        self.assertIsNone(provider.files)
+        threading_.Thread.assert_not_called()
 
 
 if __name__ == "__main__":
