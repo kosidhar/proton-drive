@@ -26,7 +26,7 @@ import {
 } from '../sdk';
 import { APP_PACKAGE_VERSION } from '../version';
 import { openDoc } from './openDoc';
-import { DAEMON_NOT_RUNNING_MESSAGE, runAvailabilityCommand } from './availabilityCommands';
+import { DAEMON_NOT_RUNNING_MESSAGE, runAvailabilityCommand, runAvailabilityNotify } from './availabilityCommands';
 import { controlSocketDirProblem, daemonRunning, MOVING_FILES_MESSAGE, pendingMoveMarker, syncPassError } from './daemonProbe';
 import { defaultControlSocketPath } from '../daemon/controlServer';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
@@ -95,8 +95,25 @@ async function resolveConflictOnDaemon(id: number, choice: string): Promise<{ lo
     return { localRelPath: body.conflict?.localRelPath ?? '?' };
 }
 
-async function runAvailabilityCli(action: 'pin' | 'free' | 'hide' | 'unhide' | 'status', target: string | undefined): Promise<void> {
-    if (!target) {
+async function runAvailabilityCli(
+    action: 'pin' | 'free' | 'hide' | 'unhide' | 'status',
+    targets: string[],
+    notify = false,
+): Promise<void> {
+    if (notify && (action === 'pin' || action === 'free' || action === 'hide')) {
+        // From a file manager's menu there is no terminal: results are desktop notifications (and on stdout too)
+        if (targets.length === 0) {
+            sendDesktopNotification({ title: 'Nothing chosen', body: `Choose a file or folder to ${action}.` });
+            process.exit(1);
+        }
+        const code = await runAvailabilityNotify(action, targets, await daemonSyncDir(), (title, body) => {
+            console.log(`${title}: ${body}`);
+            sendDesktopNotification({ title, body });
+        });
+        if (code !== 0) process.exit(code);
+        return;
+    }
+    if (targets.length !== 1) {
         console.error(`Usage: protondrive ${action} <path>`);
         process.exit(1);
     }
@@ -105,7 +122,7 @@ async function runAvailabilityCli(action: 'pin' | 'free' | 'hide' | 'unhide' | '
         console.error(DAEMON_NOT_RUNNING_MESSAGE);
         process.exit(2);
     }
-    const code = await runAvailabilityCommand(action, target, syncDir);
+    const code = await runAvailabilityCommand(action, targets[0], syncDir);
     if (code !== 0) process.exit(code);
 }
 
@@ -157,6 +174,7 @@ Daemon & Desktop GUI Commands:
   pin <path>                     Always keep a file or folder on this device
   free <path>                    Free up space: make downloaded files online only
   hide <path>                    Hide a file or folder from this computer
+                                 (pin, free and hide: --notify takes several paths and shows results as desktop notifications)
   unhide <path>                  Unhide it (it becomes online only)
   sync                           Trigger an immediate two-way synchronization pass
   pause                          Pause background synchronization
@@ -259,7 +277,9 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     }
 
     if (cmd === 'pin' || cmd === 'free' || cmd === 'hide' || cmd === 'unhide' || (cmd === 'status' && args[1])) {
-        await runAvailabilityCli(cmd, args[1]);
+        const notify = args.includes('--notify');
+        const targets = args.slice(1).filter((a) => a !== '--notify');
+        await runAvailabilityCli(cmd, targets, notify);
         return;
     }
 
@@ -486,7 +506,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     if (cmd === 'selective-sync') {
         const sub = args[1] || 'list';
         if (sub === 'exclude' || sub === 'include') {
-            await runAvailabilityCli(sub === 'exclude' ? 'hide' : 'unhide', args[2]);
+            await runAvailabilityCli(sub === 'exclude' ? 'hide' : 'unhide', args[2] ? [args[2]] : []);
             return;
         }
         if (!(await isDaemonRunning())) {

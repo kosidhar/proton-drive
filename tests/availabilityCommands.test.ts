@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startControlServer } from '../src/daemon/controlServer';
-import { runAvailabilityCommand, toMyFilesRelPath } from '../src/cli/availabilityCommands';
+import { runAvailabilityCommand, runAvailabilityNotify, toMyFilesRelPath } from '../src/cli/availabilityCommands';
 import type { AvailabilityAction, AvailabilityResult } from '../src/sync/syncEngine';
 
 const SYNC = '/home/u/ProtonDrive';
@@ -67,13 +67,14 @@ describe('toMyFilesRelPath', () => {
     });
 });
 
-async function fakeDaemon(result: AvailabilityResult) {
+async function fakeDaemon(result: AvailabilityResult | Error) {
     const root = mkdtempSync(path.join(os.tmpdir(), 'pd-cli-'));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const calls: Array<[string, AvailabilityAction]> = [];
     const engine = {
         async setAvailability(relPath: string, action: AvailabilityAction) {
             calls.push([relPath, action]);
+            if (result instanceof Error) throw result;
             return result;
         },
         async availabilityOf(relPath: string) {
@@ -149,5 +150,83 @@ describe('runAvailabilityCommand', () => {
         const code = await runAvailabilityCommand('pin', '/etc/passwd', SYNC, '/nonexistent.sock');
         expect(code).toBe(1);
         expect(err.join('\n')).toContain('outside');
+    });
+});
+
+describe('runAvailabilityNotify (--notify, for the file managers with no terminal, #553)', () => {
+    function notes() {
+        const list: Array<[string, string]> = [];
+        return { list, notify: (title: string, body: string) => void list.push([title, body]) };
+    }
+
+    test('success says what was done to which items, one request per item, in order', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('pin', [`${SYNC}/Docs/a.txt`, `${SYNC}/Docs/b.txt`], SYNC, notify, socketPath);
+        expect(code).toBe(0);
+        expect(calls).toEqual([['Docs/a.txt', 'pin'], ['Docs/b.txt', 'pin']]);
+        expect(list).toEqual([['Always kept on this device', 'a.txt, b.txt']]);
+    });
+
+    test('free and hide have their own success words', async () => {
+        for (const [action, title] of [['free', 'Freed up space'], ['hide', 'Hidden from this computer']] as const) {
+            const { socketPath } = await fakeDaemon({ state: 'online-only', kept: [], refused: null });
+            const { list, notify } = notes();
+            expect(await runAvailabilityNotify(action, [`${SYNC}/x`], SYNC, notify, socketPath)).toBe(0);
+            expect(list).toEqual([[title, 'x']]);
+        }
+    });
+
+    test('a refused hide says why, as GNOME Files does, and is not reported as done', async () => {
+        const reason = "Can't hide Docs: Docs/x.tmp exists only on this computer";
+        const { socketPath } = await fakeDaemon({ state: 'downloaded', kept: [], refused: reason });
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('hide', [`${SYNC}/Docs`], SYNC, notify, socketPath)).toBe(1);
+        expect(list).toEqual([["Can't hide Docs", reason]]);
+    });
+
+    test('kept items are added up', async () => {
+        const { socketPath } = await fakeDaemon({ state: 'downloaded', kept: ['x', 'y'], refused: null });
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('free', [`${SYNC}/a`, `${SYNC}/b`], SYNC, notify, socketPath)).toBe(0);
+        expect(list[0]).toEqual(['Kept 4 item(s) on this computer', "They aren't in Proton Drive yet."]);
+    });
+
+    test('a path outside the drive says Not in Proton Drive and never reaches the daemon', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('pin', ['/home/u/Documents/a.txt'], SYNC, notify, socketPath)).toBe(1);
+        expect(calls).toEqual([]);
+        expect(list).toEqual([['Not in Proton Drive', "a.txt isn't in your Proton Drive folder"]]);
+    });
+
+    test('the drive folder itself and what the drive keeps for itself are never acted on', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null });
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('hide', [SYNC, `${SYNC}/.Trash-1000`, `${SYNC}/ok.txt`], SYNC, notify, socketPath);
+        expect(code).toBe(1);
+        expect(calls).toEqual([['ok.txt', 'hide']]);
+        expect(list.map(([t]) => t)).toEqual(['Not in Proton Drive', 'Hidden from this computer']);
+    });
+
+    test('a failure names the item and gives the daemon message', async () => {
+        const { socketPath } = await fakeDaemon(new Error('Not in Proton Drive: Docs/a.txt'));
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('pin', [`${SYNC}/Docs/a.txt`], SYNC, notify, socketPath);
+        expect(code).toBe(1);
+        expect(list).toEqual([["Proton Drive couldn't change a.txt", 'Not in Proton Drive: Docs/a.txt']]);
+    });
+
+    test('with the daemon not running (no sync folder known) it says so once', async () => {
+        const { list, notify } = notes();
+        expect(await runAvailabilityNotify('pin', [`${SYNC}/a`, `${SYNC}/b`], null, notify)).toBe(2);
+        expect(list).toEqual([["Proton Drive isn't running", 'Start Proton Drive, then try again.']]);
+    });
+
+    test('with no control socket it says the daemon is not running once, and tries no more items', async () => {
+        const { list, notify } = notes();
+        const code = await runAvailabilityNotify('pin', [`${SYNC}/a`, `${SYNC}/b`], SYNC, notify, path.join(os.tmpdir(), 'pd-nonexistent', 'c.sock'));
+        expect(code).toBe(2);
+        expect(list).toEqual([["Proton Drive isn't running", 'Start Proton Drive, then try again.']]);
     });
 });

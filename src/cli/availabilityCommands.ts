@@ -60,6 +60,41 @@ interface AvailabilityReply {
     error?: string;
 }
 
+type PostResult =
+    | { kind: 'ok'; body: AvailabilityReply }
+    | { kind: 'down' }
+    | { kind: 'error'; message: string };
+
+/** One request to the daemon's control socket; the caller says what each outcome means to its user. */
+async function requestAvailability(action: AvailabilityAction | 'status', relPath: string, socketPath: string): Promise<PostResult> {
+    let res: Response;
+    try {
+        const init: RequestInit & { unix: string } = { unix: socketPath };
+        if (action === 'status') {
+            res = await fetch(`http://localhost/availability?path=${encodeURIComponent(relPath)}`, init);
+        } else {
+            res = await fetch('http://localhost/availability', {
+                ...init,
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: relPath, action }),
+            });
+        }
+    } catch {
+        return { kind: 'down' };
+    }
+    let body: AvailabilityReply;
+    try {
+        body = (await res.json()) as AvailabilityReply;
+    } catch {
+        return { kind: 'error', message: `Unexpected reply from the daemon (HTTP ${res.status})` };
+    }
+    if (!res.ok) {
+        return { kind: 'error', message: body.error ?? `The daemon refused the request (HTTP ${res.status})` };
+    }
+    return { kind: 'ok', body };
+}
+
 /** Runs one availability command against the daemon's control socket and returns the exit code. */
 export async function runAvailabilityCommand(
     action: AvailabilityAction | 'status',
@@ -83,35 +118,16 @@ export async function runAvailabilityCommand(
     const verbs = { pin: 'Pinning', free: 'Freeing', hide: 'Hiding', unhide: 'Unhiding', status: 'Checking' };
     console.log(`${verbs[action]} ${relPath || '/my-files'}…`);
 
-    let res: Response;
-    try {
-        const init: RequestInit & { unix: string } = { unix: socketPath };
-        if (action === 'status') {
-            res = await fetch(`http://localhost/availability?path=${encodeURIComponent(relPath)}`, init);
-        } else {
-            res = await fetch('http://localhost/availability', {
-                ...init,
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ path: relPath, action }),
-            });
-        }
-    } catch {
+    const result = await requestAvailability(action, relPath, socketPath);
+    if (result.kind === 'down') {
         console.error(DAEMON_NOT_RUNNING_MESSAGE);
         return 2;
     }
-
-    let body: AvailabilityReply;
-    try {
-        body = (await res.json()) as AvailabilityReply;
-    } catch {
-        console.error(`Unexpected reply from the daemon (HTTP ${res.status})`);
+    if (result.kind === 'error') {
+        console.error(result.message);
         return 1;
     }
-    if (!res.ok) {
-        console.error(body.error ?? `The daemon refused the request (HTTP ${res.status})`);
-        return 1;
-    }
+    const body = result.body;
 
     console.log(`${relPath || '/my-files'}: ${body.state}`);
     for (const kept of body.kept ?? []) {
@@ -122,4 +138,101 @@ export async function runAvailabilityCommand(
         return 1;
     }
     return 0;
+}
+
+export type Notify = (title: string, body: string) => void;
+
+export const NOT_RUNNING_TITLE = "Proton Drive isn't running";
+export const NOT_RUNNING_BODY = 'Start Proton Drive, then try again.';
+export const NOT_IN_DRIVE_TITLE = 'Not in Proton Drive';
+
+const DONE_TITLES = {
+    pin: 'Always kept on this device',
+    free: 'Freed up space',
+    hide: 'Hidden from this computer',
+};
+
+function summarize(names: string[], limit = 3): string {
+    const shown = names.slice(0, limit).join(', ');
+    return names.length <= limit ? shown : `${shown} and ${names.length - limit} more`;
+}
+
+/** Files the drive keeps for itself: never an item to keep, free or hide (the same set the file managers' menus skip). */
+function keptByTheDrive(relPath: string): boolean {
+    return relPath.split('/').some((part) => part === '.xdg-volume-info' || part.startsWith('.Trash-') || part.startsWith('.proton-drive-tmp-'));
+}
+
+/**
+ * The file managers' way in (Dolphin's service menu runs `protondrive pin|free|hide --notify <paths>`, with no terminal):
+ * every result is told through `notify` (a desktop notification), with the same words as the GNOME Files menu. Each item
+ * goes to the daemon in turn; when the daemon isn't running that is said once and the rest are not tried.
+ * `syncDir` is null when the daemon isn't running. Returns the exit code: 0 all done, 1 something wasn't, 2 no daemon.
+ */
+export async function runAvailabilityNotify(
+    action: 'pin' | 'free' | 'hide',
+    inputs: string[],
+    syncDir: string | null,
+    notify: Notify,
+    socketPath: string = defaultControlSocketPath(),
+): Promise<number> {
+    if (syncDir === null) {
+        notify(NOT_RUNNING_TITLE, NOT_RUNNING_BODY);
+        return 2;
+    }
+    const unsafe = controlSocketDirProblem(socketPath);
+    if (unsafe !== null) {
+        notify("Proton Drive couldn't change anything", unsafe);
+        return 1;
+    }
+    let code = 0;
+    const outside: string[] = [];
+    const failed: Array<{ name: string; message: string }> = [];
+    const done: string[] = [];
+    let kept = 0;
+    for (const input of inputs) {
+        const name = path.basename(input.replace(/\/+$/, '')) || input;
+        let relPath: string;
+        try {
+            relPath = toMyFilesRelPath(input, syncDir);
+        } catch {
+            outside.push(name);
+            continue;
+        }
+        if (relPath === '' || keptByTheDrive(relPath)) {
+            // Dolphin offers the menu on the drive folder itself too; never act on the whole drive from a click
+            outside.push(name);
+            continue;
+        }
+        const result = await requestAvailability(action, relPath, socketPath);
+        if (result.kind === 'down') {
+            notify(NOT_RUNNING_TITLE, NOT_RUNNING_BODY);
+            return 2;
+        }
+        if (result.kind === 'error') {
+            failed.push({ name, message: result.message });
+            continue;
+        }
+        kept += result.body.kept?.length ?? 0;
+        if (result.body.refused) {
+            notify(`Can't ${action} ${name}`, result.body.refused);
+            code = 1;
+            continue;
+        }
+        done.push(name);
+    }
+    if (outside.length > 0) {
+        notify(NOT_IN_DRIVE_TITLE, `${summarize(outside)} ${outside.length === 1 ? "isn't" : "aren't"} in your Proton Drive folder`);
+        code = 1;
+    }
+    if (kept > 0) {
+        notify(`Kept ${kept} item(s) on this computer`, "They aren't in Proton Drive yet.");
+    }
+    if (failed.length > 0) {
+        notify(`Proton Drive couldn't change ${summarize(failed.map((f) => f.name))}`, failed[0].message);
+        code = 1;
+    }
+    if (done.length > 0) {
+        notify(DONE_TITLES[action], summarize(done));
+    }
+    return code;
 }
