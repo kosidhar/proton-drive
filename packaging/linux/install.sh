@@ -178,7 +178,7 @@ if [ -d "$SRC_Root/bin" ]; then
   [ -f "$SRC_Root/share/nemo-python/extensions/proton_drive_nemo.py" ] && \
     install -Dm644 "$SRC_Root/share/nemo-python/extensions/proton_drive_nemo.py" "$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py"
   [ -f "$SRC_Root/share/kio/servicemenus/protondrive.desktop" ] && \
-    install -Dm644 "$SRC_Root/share/kio/servicemenus/protondrive.desktop" "$PREFIX/share/kio/servicemenus/protondrive.desktop"
+    install -Dm755 "$SRC_Root/share/kio/servicemenus/protondrive.desktop" "$PREFIX/share/kio/servicemenus/protondrive.desktop"
   [ -f "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg" ] && \
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   [ -f "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" ] && \
@@ -199,7 +199,8 @@ else
   install -Dm644 "$SRC_Root/packaging/linux/io.github.kosidhar.ProtonDrive.xml" "$PREFIX/share/mime/packages/io.github.kosidhar.ProtonDrive.xml"
   install -Dm644 "$SRC_Root/packaging/linux/io.github.kosidhar.ProtonDrive.OpenDoc.desktop" "$PREFIX/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop"
   install -Dm644 "$SRC_Root/linux/nemo/proton_drive_nemo.py" "$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py"
-  install -Dm644 "$SRC_Root/linux/dolphin/protondrive.desktop" "$PREFIX/share/kio/servicemenus/protondrive.desktop"
+  # Executable on purpose: KDE shows a service menu from a user's own folder (--user) only when the file is (#553)
+  install -Dm755 "$SRC_Root/linux/dolphin/protondrive.desktop" "$PREFIX/share/kio/servicemenus/protondrive.desktop"
   install -Dm644 "$SRC_Root/LICENSE" "$PREFIX/share/licenses/kosidhar-protondrive/LICENSE"
   install -Dm644 "$SRC_Root/THIRD_PARTY_NOTICES.md" "$PREFIX/share/licenses/kosidhar-protondrive/THIRD_PARTY_NOTICES.md"
   install -Dm644 "$SRC_Root/assets/mimetypes/LICENSE" "$PREFIX/share/licenses/kosidhar-protondrive/LICENSE.proton-file-icons"

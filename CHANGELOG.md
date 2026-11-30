@@ -13,6 +13,10 @@ pre-release.
 - **Show in Files** in Activity and Shared now refuses symbolic links that lead outside the sync folder, as well as broken or looping links (#556).
 - Items skipped because their Proton Drive name can't exist on Linux are now summarised per pass instead of writing one activity log entry per item (#542).
 
+### Added
+
+- KDE's Dolphin and Cinnamon's Nemo now have **Always keep on this device**, **Free up space** and **Hide from this computer** in the right-click menu, as GNOME Files does, and **Share…** too (Nemo also has **Copy Link**). Dolphin shows results as desktop notifications, from the new `--notify` option of `protondrive pin`, `free` and `hide`, which now take several paths (#553).
+
 ### Fixed
 
 - A folder or file synced through a symbolic link before links were skipped (#540) no longer shows as synced, and removing the link or replacing it with a real folder no longer moves its copy in Proton Drive to the trash: the first time the app sees such a link, it forgets what it synced through it, without changing anything on this computer or in Proton Drive (#578).

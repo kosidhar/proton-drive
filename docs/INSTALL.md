@@ -26,7 +26,9 @@ away.
 - **Files:** restart it once (`nautilus -q`, or log out and back in) so it loads the extension.
 - **The tray icon:** Ubuntu shows it out of the box. On other GNOME desktops, enable the "AppIndicator and
   KStatusNotifierItem Support" extension.
-- **Cinnamon:** for Nemo's right-click menu, also install `nemo-python`.
+- **Cinnamon:** for Nemo's status icons and right-click menu, also install `nemo-python`, then restart Nemo (`nemo -q`).
+- **KDE Plasma:** Dolphin's right-click menu (a **Proton Drive** submenu) needs nothing more. It shows results as desktop
+  notifications.
 
 To update, install the new version's `.deb` the same way.
 

@@ -53,14 +53,15 @@ syncs: changes made through the link aren't uploaded.
 | Warning | An error or a conflict: the app's Home says what to do |
 | Lock | A Proton Docs or Sheets file, which is read-only |
 
-The icons update by themselves within a couple of seconds. They appear in GNOME Files. Cinnamon's Nemo and KDE's
-Dolphin have a smaller integration: see the [README](../README.md#works-best-with).
+The icons update by themselves within a couple of seconds. They appear in GNOME Files and Cinnamon's Nemo. KDE's
+Dolphin has no status icons (they need a compiled KDE plugin), but it has the right-click menu below: see the
+[README](../README.md#works-best-with).
 
 **After installing or upgrading,** restart Files once (`nautilus -q`) so it loads the new extension.
 
 ## The right-click menu
 
-On one item or many, in GNOME Files:
+In GNOME Files, Cinnamon's Nemo and KDE's Dolphin, on one item or many:
 
 - **Always keep on this device:** download it and keep it here.
 - **Free up space:** remove the copies on this computer. They stay in Proton Drive and download again when opened.
@@ -74,6 +75,12 @@ On one item:
 - **Share…:** opens the app's Share window, with the item's link (with an optional password and expiry), inviting
   people as viewer or editor, and who has access.
 - **Copy Link:** copies the item's link, making one if it has none. An existing link is never changed.
+
+In Files and Nemo these are in the menu itself, and only for items in Proton Drive. In Dolphin they are in the
+**Proton Drive** submenu, next to **Sync Now** and **Status & Settings…**; Dolphin can't show a submenu for one folder
+only, so it is in every right-click menu, and outside Proton Drive the actions say **Not in Proton Drive**. Dolphin has
+no window for results, so what happened (done, refused, kept, or that Proton Drive isn't running) is shown as a desktop
+notification, the same words as in Files.
 
 The icons and the right-click actions also work when Proton Drive is a plain folder, for what is on this computer.
 

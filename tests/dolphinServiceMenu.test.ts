@@ -99,3 +99,25 @@ describe('the Dolphin service menu', () => {
         }
     });
 });
+
+describe('the Dolphin and Nemo files are installed (#553)', () => {
+    const root = path.join(import.meta.dir, '..');
+    const read = (file: string): string => readFileSync(path.join(root, file), 'utf8');
+
+    test('package.sh stages both, in the folders KDE and nemo-python read', () => {
+        const sh = read('packaging/linux/package.sh');
+        expect(sh).toContain('"$ROOT/linux/dolphin/protondrive.desktop"');
+        expect(sh).toContain('"$STAGE/usr/share/kio/servicemenus/protondrive.desktop"');
+        expect(sh).toContain('"$ROOT/linux/nemo/proton_drive_nemo.py"');
+        expect(sh).toContain('"$STAGE/usr/share/nemo-python/extensions/proton_drive_nemo.py"');
+    });
+
+    test('install.sh installs both from the source tree and removes both, the service menu executable for --user', () => {
+        const sh = read('packaging/linux/install.sh');
+        expect(sh).toContain('"$SRC_Root/linux/nemo/proton_drive_nemo.py" "$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py"');
+        expect(sh).toContain('install -Dm755 "$SRC_Root/linux/dolphin/protondrive.desktop" "$PREFIX/share/kio/servicemenus/protondrive.desktop"');
+        expect(sh).toContain('install -Dm755 "$SRC_Root/share/kio/servicemenus/protondrive.desktop"');
+        expect(sh).toContain('"$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py"');
+        expect(sh).toContain('"$PREFIX/share/kio/servicemenus/protondrive.desktop"');
+    });
+});
