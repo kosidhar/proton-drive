@@ -3,7 +3,8 @@ Cinnamon Files (Nemo) extension for Proton Drive on Linux.
 
 - Emblems: real item states from the daemon's /fm/states API (Always keep, Downloaded, Online only, Partial, Syncing,
   Needs attention) for the configured sync folder, updated live from /fm/events (#530).
-- Right-click: Sync Now and Status & Settings… for items inside the configured sync folder.
+- Right-click: for items inside the configured sync folder, the same actions as GNOME Files (Always keep on this
+  device, Free up space, Hide from this computer, Share…, Copy Link), then Sync Now and Status & Settings… (#553).
 
 Everything talks to the daemon off the GTK thread through the user-only control socket so Nemo never blocks and never
 shows a synced mark for files that are still uploading, errored, in conflict, ignored, or outside the sync folder.
@@ -26,6 +27,7 @@ from gi.repository import Gio, GLib, GObject, Nemo
 # The client functions below are the tray's (linux/tray/proton_drive_tray.py), unchanged: a test keeps them identical
 CONTROL_CONNECT_TIMEOUT = 0.5
 MOUNT_READ_TIMEOUT = 15.0
+ACTION_READ_TIMEOUT = 600.0  # a Free up space of a big folder, or a Hide waiting for its uploads, takes a while
 STATES_READ_TIMEOUT = 2.0
 EVENTS_READ_TIMEOUT = 75.0  # two missed pings: the daemon is gone
 EVENTS_BACKOFF = (1, 2, 4, 8, 16, 30)
@@ -43,6 +45,17 @@ EMBLEMS = {
 SYNCING_EMBLEM = "emblem-synchronizing"
 ATTENTION_EMBLEM = "emblem-important"
 FALLBACK_ROOT = os.path.expanduser("~/ProtonDrive")  # for the menu only, while the daemon can't say where the drive is
+
+PIN_LABEL = "Always keep on this device"
+FREE_LABEL = "Free up space"
+HIDE_LABEL = "Hide from this computer"
+COPY_LINK_LABEL = "Copy Link"
+SHARE_LABEL = "Share…"
+NOT_RUNNING = "Proton Drive isn't running"
+
+SHARE_NOT_UTF8 = "Proton Drive can't share an item whose path isn't valid UTF-8"
+CHANGE_NOT_UTF8 = "Proton Drive can't change an item whose path isn't valid UTF-8"
+UNKNOWN = object()  # a state not fetched yet (None is "no emblem": a local item matching an ignore pattern)
 
 
 class ControlError(Exception):
@@ -316,6 +329,21 @@ def is_utf8_path(path) -> bool:
         return False
 
 
+def safe_name(path: str) -> str:
+    """Basename made safe as UTF-8 text for notifications (non-UTF-8 bytes become U+FFFD)."""
+    return os.path.basename(path).encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def share_path_problem(path):
+    """Why the app can't be asked to share the item at path, or None. The request is one line of UTF-8 text: a path
+    with a line break can't travel in it, nor one that isn't UTF-8."""
+    if not is_utf8_path(path):
+        return SHARE_NOT_UTF8
+    if "\n" in path:
+        return "Proton Drive can't share an item whose path has a line break in it"
+    return None
+
+
 def skipped(rel: str) -> bool:
     """Files the drive keeps for itself, which never get an emblem."""
     for part in rel.split("/"):
@@ -394,6 +422,22 @@ class FileTracker:
         self.paths.clear()
 
 
+def _notify(title: str, body: str) -> None:
+    try:
+        _spawn_detached(["notify-send", "--app-name=Proton Drive", "--icon=io.github.kosidhar.ProtonDrive", title, body])
+    except OSError:
+        pass
+
+
+def _copy_to_clipboard(text):
+    """Puts text on the clipboard of Nemo's GTK 3. Raises when there is no display: the caller says so."""
+    from gi.repository import Gdk, Gtk
+
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_text(text, -1)
+    clipboard.store()  # so it outlives Nemo's window
+
+
 def _transient(error):
     """Whether a failed request may well work if asked again: the daemon not reachable or not answering in time."""
     if error is None or not isinstance(error, ControlError):
@@ -402,12 +446,19 @@ def _transient(error):
     return text.startswith("Can't reach") or text.startswith("Proton Drive is still working")
 
 
+def summarize(names, limit=3):
+    shown = ", ".join(names[:limit])
+    return shown if len(names) <= limit else f"{shown} and {len(names) - limit} more"
+
+
 class ProtonDriveNemoFiles:
     """Main-loop state for the Nemo extension: resolves real file emblems from the daemon off the GTK thread."""
 
-    def __init__(self, request, run, clock=time.monotonic, later=None, lookup=None):
+    def __init__(self, request, run, notify=None, clock=time.monotonic, later=None, copy=None, lookup=None):
         self.request = request
         self.run = run
+        self.notify = notify or (lambda title, body: None)
+        self.copy = copy or (lambda text: (_ for _ in ()).throw(RuntimeError("no clipboard")))
         self.clock = clock
         self.later = later or (lambda fn, seconds: None)
         self.root = None
@@ -419,6 +470,7 @@ class ProtonDriveNemoFiles:
         self.tracker = FileTracker(lookup or _lookup_file)
         self.waiting = {}
         self.generation = 0
+        self.busy = set()  # paths an action is working on, shown as syncing
 
     def ask_root(self):
         now = self.clock()
@@ -447,8 +499,153 @@ class ProtonDriveNemoFiles:
             self.root = sync_dir
             self.forget_everything()
 
+    def state_of(self, path):
+        entry = self.cache.get(os.path.dirname(path), self.clock(), None if self.stream_up else STALE_WITHOUT_EVENTS)
+        if entry is None:
+            return UNKNOWN
+        return entry["children"].get(os.path.basename(path), UNKNOWN)
+
+    # The menu
+
     def menu_root(self):
         return self.root or FALLBACK_ROOT
+
+    def selection(self, paths):
+        """'outside' when anything selected is outside the drive (no menu), 'drive' when it holds the drive itself or a
+        file the drive keeps for itself (Sync Now and Open only), else 'items' (the availability actions too)."""
+        root = self.menu_root()
+        kind = "items"
+        for path in paths:
+            rel = rel_to_root(root, path) if path else None
+            if rel is None:
+                return "outside"
+            if rel == "" or skipped(rel):
+                kind = "drive"
+        return kind
+
+    def actions_for(self, paths):
+        """Which of pin, free and hide to offer for a selection inside the drive (see the plan's Task 5)."""
+        states = [self.state_of(p) for p in paths]
+        acting = [s for s in states if s is not None]
+        if not acting:
+            return []
+        known = lambda s: s is not UNKNOWN  # noqa: E731
+        actions = []
+        if not all(known(s) and s.get("availability") == "pinned" for s in acting):
+            actions.append("pin")
+        # Whatever has something here can be freed, a folder partly here included (#183, #176)
+        if any(not known(s) or s.get("availability") in ("pinned", "downloaded", "partial") for s in acting):
+            actions.append("free")
+        actions.append("hide")
+        return actions
+
+    def share_items_for(self, paths):
+        """Which sharing items to offer: Share… and Copy Link for exactly one item inside the drive (not the drive itself, not a
+        file it keeps for itself, not one an ignore pattern leaves out of the drive)."""
+        if len(paths) == 1 and self.selection(paths) == "items" and self.state_of(paths[0]) is not None:
+            return ["share", "copy-link"]
+        return []
+
+    def share(self, path):
+        """Opens the app's Share window on the item (#216), starting the app if it isn't running."""
+        problem = share_path_problem(path)
+        if problem:
+            self.notify("Couldn't open Share", problem)
+            return
+        found_but_failed = False
+        for exe in (os.path.expanduser("~/.local/bin/protondrive-gui"), "/usr/bin/protondrive-gui", "protondrive-gui"):
+            try:
+                _spawn_detached([exe, "--share", path])
+                return
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                found_but_failed = True
+                continue
+        if found_but_failed:
+            self.notify("Couldn't open Share", "protondrive-gui didn't start.")
+        else:
+            self.notify("Couldn't open Share", "The Proton Drive app isn't installed.")
+
+    def copy_link(self, path):
+        """Asks the daemon for the item's share link (making one only if none exists) and puts it on the clipboard.
+        Never logs the link or the error text."""
+        if not is_utf8_path(path):
+            self.notify("Couldn't copy the link", SHARE_NOT_UTF8)
+            return
+        rel = rel_to_root(self.menu_root(), path)
+        name = os.path.basename(path)
+
+        def work():
+            return self.request("POST", "/share/link", {"path": rel}, ACTION_READ_TIMEOUT)
+
+        def done(result, error):
+            if error is not None or not isinstance(result, dict) or not result.get("url"):
+                text = str(error) if isinstance(error, ControlError) else "Proton Drive didn't answer."
+                self.notify("Couldn't copy the link", text)
+                return
+            try:
+                self.copy(str(result["url"]))
+            except Exception:
+                self.notify("Couldn't copy the link", "No clipboard is available")
+                return
+            self.notify("Link copied", f"Anyone with the link can view {name}" if result.get("created") else name)
+
+        self.run(work, done)
+
+    def act(self, action, paths):
+        root = self.menu_root()
+        targets = [p for p in paths if self.state_of(p) is not None]
+        valid = [p for p in targets if is_utf8_path(p)]
+        invalid = [(p, None, CHANGE_NOT_UTF8) for p in targets if not is_utf8_path(p)]
+        if not valid:
+            if invalid:
+                self.report(action, invalid)
+            return
+        rels = [rel_to_root(root, p) for p in valid]
+        for path in valid:
+            self.busy.add(path)
+            self.invalidate(self.tracker.get(path))
+
+        def work():
+            results = []
+            for path, rel in zip(valid, rels):
+                try:
+                    results.append((path, self.request("POST", "/availability", {"path": rel, "action": action}, ACTION_READ_TIMEOUT), None))
+                except ControlError as err:
+                    results.append((path, None, str(err)))
+                    if str(err).startswith("Can't reach"):
+                        break
+            return results
+
+        def done(results, error):
+            for path in valid:
+                self.busy.discard(path)
+                self.cache.drop(os.path.dirname(path))
+                self.invalidate(self.tracker.get(path))
+            if error is not None:
+                results = [(valid[0], None, str(error))]
+            self.report(action, (results or []) + invalid)
+
+        self.run(work, done)
+
+    def report(self, action, results):
+        failed = [(p, e) for p, _r, e in results if e is not None]
+        if any(e.startswith("Can't reach") for _p, e in failed):
+            self.notify(NOT_RUNNING, "Start Proton Drive, then try again.")
+            return
+        kept = 0
+        for path, result, _e in results:
+            if not isinstance(result, dict):
+                continue
+            if result.get("refused"):
+                self.notify(f"Can't hide {safe_name(path)}", str(result["refused"]))
+            kept += len(result.get("kept") or [])
+        if kept:
+            self.notify(f"Kept {kept} item(s) on this computer", "They aren't in Proton Drive yet.")
+        if failed:
+            names = [safe_name(p) for p, _e in failed]
+            self.notify(f"Proton Drive couldn't change {summarize(names)}", failed[0][1])
 
     def file_info(self, file):
         """Answers Nemo at once: the emblem now if the folder's states are known, else later through add_emblem."""
@@ -502,6 +699,9 @@ class ProtonDriveNemoFiles:
         self.run(lambda: self.request("GET", query, None, STATES_READ_TIMEOUT), done)
 
     def apply(self, file, path, entry):
+        if path in self.busy:
+            file.add_emblem(SYNCING_EMBLEM)
+            return
         emblem = emblem_for(entry["children"].get(os.path.basename(path)))
         if emblem:
             file.add_emblem(emblem)
@@ -672,7 +872,9 @@ class ProtonDriveNemoExtension(GObject.GObject, Nemo.MenuProvider, Nemo.InfoProv
         self.files = ProtonDriveNemoFiles(
             request=_socket_request,
             run=_run_in_thread,
+            notify=_notify,
             later=_later,
+            copy=_copy_to_clipboard,
         )
         self.files.ask_root()
         threading.Thread(
@@ -700,13 +902,31 @@ class ProtonDriveNemoExtension(GObject.GObject, Nemo.MenuProvider, Nemo.InfoProv
         files = args[-1] if args else []
         if not files:
             return []
-        root = self.files.menu_root()
-        for f in files:
-            if f.get_uri_scheme() != "file":
-                return []
-            filepath = f.get_location().get_path()
-            if rel_to_root(root, filepath) is None:
-                return []
+        paths = [f.get_location().get_path() if f.get_uri_scheme() == "file" else None for f in files]
+        kind = self.files.selection(paths)
+        if kind == "outside":
+            return []
+        items = []
+        labels = {
+            "pin": (PIN_LABEL, "Download and keep these on this computer, including what is added later"),
+            "free": (FREE_LABEL, "Remove the copies on this computer; they stay in Proton Drive"),
+            "hide": (HIDE_LABEL, "Remove these from this computer and from Files; unhide them in the Proton Drive app's Settings"),
+        }
+        for action in self.files.actions_for(paths) if kind == "items" else []:
+            label, tip = labels[action]
+            item = Nemo.MenuItem(name=f"ProtonDriveNemo::{action.capitalize()}", label=label, tip=tip)
+            item.connect("activate", lambda _menu, a=action: self.files.act(a, paths))
+            items.append(item)
+
+        if kind == "items":
+            for action in self.files.share_items_for(paths):
+                if action == "share":
+                    item = Nemo.MenuItem(name="ProtonDriveNemo::Share", label=SHARE_LABEL, tip="Share this in the Proton Drive app: link, people, who has access")
+                    item.connect("activate", lambda _menu: self.files.share(paths[0]))
+                else:
+                    item = Nemo.MenuItem(name="ProtonDriveNemo::CopyLink", label=COPY_LINK_LABEL, tip="Copy a link anyone can use to view this")
+                    item.connect("activate", lambda _menu: self.files.copy_link(paths[0]))
+                items.append(item)
 
         sync_item = Nemo.MenuItem(
             name="ProtonDriveNemo::SyncNow",
@@ -721,7 +941,7 @@ class ProtonDriveNemoExtension(GObject.GObject, Nemo.MenuProvider, Nemo.InfoProv
             tip="Open the Proton Drive app: how sync is going, what needs you, and its settings",
         )
         gui_item.connect("activate", self._on_open_gui)
-        return [sync_item, gui_item]
+        return items + [sync_item, gui_item]
 
     def _on_sync_now(self, _menu):
         def work():
