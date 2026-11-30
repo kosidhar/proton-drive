@@ -87,14 +87,17 @@ done
 
 # 3. In each RPM image: dnf install ./…rpm next to hicolor-icon-theme, shared-mime-info and nautilus-python, which own
 # the shared folders it puts files in, so a folder it wrongly owns conflicts as it would for a user (#548); then it
-# owns no folder but its own, at 0755, and every program starts and reports this version
+# owns no folder but its own, at 0755, every RPM header and 32-bit CPIO payload mode has no stray bits that rpm-ostree
+# rejects (#552), and every program starts and reports this version
 for image in $RPM_IMAGES; do
   echo "==> $image: installing $RPM with dnf..."
-  if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" -e RPM="$RPM" "$image" bash -c '
+  if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-rpm-modes.py,dst=/check-rpm-modes.py,readonly" -e RPM="$RPM" "$image" bash -c '
       set -u
       dnf install -y -q hicolor-icon-theme shared-mime-info nautilus-python >/dev/null 2>&1 || { echo "installing the shared folders owners failed"; exit 1; }
       dnf install -y "/pkgs/$RPM" >/tmp/dnf.log 2>&1 || { grep -iE "conflict|error" /tmp/dnf.log | head -8; exit 1; }
       rpm -q --qf "[%{FILEMODES:perms} %{FILENAMES}\n]" kosidhar-protondrive | awk "\$1 ~ /^d/ { print \"owns: \" \$1 \" \" \$2 }"
+      rpm -qp --nosignature --qf "[mode: %{FILEMODES:octal} %{FILENAMES}\n]" "/pkgs/$RPM"
+      rpm2cpio "/pkgs/$RPM" | python3 /check-rpm-modes.py || echo "cpio-bad: CPIO payload mode check failed"
       echo "daemon: $(protondrive --version 2>&1 | head -1)"
       echo "app: $(protondrive-gui --version 2>&1 | head -1)"
       echo "helper: $(protondrive-vfs --help 2>&1 | head -1)"
@@ -118,13 +121,33 @@ for image in $RPM_IMAGES; do
       *) echo "    owns a folder that isn't its own: $dir"; ok=0 ;;
     esac
   done < <(sed -n 's/^owns: //p' <<<"$out")
+  # Check both the 16-bit RPM header modes and the full 32-bit CPIO payload modes (rpm-ostree rejects stray upper bits
+  # such as 0x80000000 in CPIO with "invalid bits in mode", which RPMTAG_FILEMODES truncates, #552)
+  mode_count=0
+  while read -r oct file; do
+    [ -n "$file" ] || continue
+    mode_count=$((mode_count + 1))
+    case "$oct" in
+      40755|040755|100644|100755|120777) ;;
+      *) echo "    invalid RPM header mode $oct for $file"; ok=0 ;;
+    esac
+  done < <(sed -n 's/^mode: //p' <<<"$out")
+  if [ "$mode_count" = 0 ]; then
+    echo "    no RPM file modes were reported"
+    ok=0
+  fi
+  cpio_count="$(sed -n 's/^cpio-ok: //p' <<<"$out" | tail -n 1)"
+  if [ -z "$cpio_count" ] || grep -q "^cpio-bad: " <<<"$out"; then
+    sed -n 's/^cpio-bad: /    /p' <<<"$out"
+    ok=0
+  fi
   if [ "$ok" = 1 ]; then
-    echo "PASS $image: installed with dnf next to the shared folders' owners, owns only its own folders, and the daemon, the app and the drive helper start"
+    echo "PASS $image: installed with dnf next to the shared folders' owners, owns only its own folders, RPM header ($mode_count) and 32-bit CPIO ($cpio_count) modes are clean for rpm-ostree, and the daemon, the app and the drive helper start"
   else
     echo "FAIL $image:"
     failed=1
   fi
-  printf '%s\n' "$out" | sed 's/^/    /'
+  printf '%s\n' "$out" | sed '/^mode: /d; /^cpio-ok: /d; s/^/    /'
 done
 
 # 4. Arch PKGBUILD matches this version, lists only x86_64, and points to the release tarball (#535)

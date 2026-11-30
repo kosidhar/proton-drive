@@ -46,6 +46,24 @@ weak dependencies. If you have, install those two yourself.
 
 The `.rpm` is built and checked less often than the `.deb`. Please report anything that doesn't work.
 
+## Fedora Atomic (Silverblue, Kinoite, Bazzite)
+
+You have two options on immutable Fedora desktops:
+
+- **Layer the `.rpm` with `rpm-ostree`:**
+  ```bash
+  rpm-ostree install ./kosidhar-protondrive-<version>-linux-x86_64.rpm
+  systemctl reboot
+  ```
+  After rebooting, the app, background service, tray icon, and file manager integrations (Dolphin's right-click menu on
+  Kinoite and KDE Bazzite, or GNOME Files on Silverblue and GNOME Bazzite) are installed as a layered package that stays
+  in place across OS updates. On GNOME, layer `nautilus-python` and `libayatana-appindicator-gtk3` too, since
+  `rpm-ostree` skips weak dependencies by default. To remove it later, run `rpm-ostree uninstall kosidhar-protondrive`
+  and reboot.
+- **Run the [AppImage](#appimage-any-distribution-nothing-to-install):** no package layering or reboot needed. On first
+  run it sets up Dolphin's right-click menu (and the GNOME Files or Nemo extension if `nautilus-python` or `nemo-python`
+  is already installed) plus the Proton Docs and Sheets open handler.
+
 ## Arch Linux and Manjaro
 
 Download `kosidhar-protondrive-<version>-linux-x86_64.tar.gz` and `PKGBUILD` from the same release on the
@@ -147,7 +165,8 @@ uninstall leaves them there. An older version, which knows nothing of that folde
 3. **Quit Proton Drive:** **Quit Proton Drive** in the tray menu. Without a tray, run
    `curl -s -X POST http://127.0.0.1:49152/api/quit`. Check that `pgrep -a protondrive` prints nothing.
 4. **Uninstall:** `sudo apt remove kosidhar-protondrive`, `sudo dnf remove kosidhar-protondrive`,
-   `sudo pacman -R kosidhar-protondrive`, or `./install.sh --uninstall` for the tarball.
+   `rpm-ostree uninstall kosidhar-protondrive` (then reboot, on Fedora Atomic), `sudo pacman -R kosidhar-protondrive`,
+   or `./install.sh --uninstall` for the tarball.
 
 Your files in `~/ProtonDrive` and in Proton Drive are left alone. So is the app's own data: the sync database and
 caches, in `~/.local/share/proton-drive-ubuntu`, and its logs, in `~/.local/state/proton-drive-ubuntu`. Delete those

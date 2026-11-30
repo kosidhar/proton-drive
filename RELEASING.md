@@ -51,9 +51,10 @@ The repo's general rules in `CLAUDE.md` apply too.
    packaging/linux/verify-release.sh
    ```
    - It installs the `.deb` with `apt` in clean Ubuntu 22.04 and Debian 12 containers, and the `.rpm` with `dnf` in
-     Fedora next to the packages that own the shared icon and MIME folders (checking it owns only its own folders),
-     starts the daemon, the app and the drive helper, and checks that the Arch `PKGBUILD` matches this version, lists
-     only `x86_64`, and points to the release tarball.
+     Fedora next to the packages that own the shared icon and MIME folders (checking it owns only its own folders and
+     that its RPM header and 32-bit CPIO payload modes are clean for `rpm-ostree`), starts the daemon, the app and the
+     drive helper, and checks that the Arch `PKGBUILD` matches this version, lists only `x86_64`, and points to the
+     release tarball.
    - It must end with `are ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
 6. **Checksums,** for this version's files only: `dist/release/` also keeps older builds.
    ```bash
