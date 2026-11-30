@@ -59,9 +59,10 @@ The repo's general rules in `CLAUDE.md` apply too.
    ```bash
    cd dist/release && sha256sum kosidhar-protondrive-X.Y.Z-* PKGBUILD > SHA256SUMS
    ```
-7. **Publish** as a GitHub pre-release while the version is `0.x`.
+7. **Publish** as a full GitHub release, marked Latest, so the repository's sidebar shows it ("vX.Y.Z · Latest"). A
+   pre-release is never Latest, and the sidebar would keep showing the previous one (#596).
    ```bash
-   gh release create vX.Y.Z --prerelease --title "vX.Y.Z (pre-release)" --notes-file notes.md \
+   gh release create vX.Y.Z --latest --title "vX.Y.Z" --notes-file notes.md \
      kosidhar-protondrive-X.Y.Z-linux-amd64.deb kosidhar-protondrive-X.Y.Z-linux-x86_64.rpm \
      kosidhar-protondrive-X.Y.Z-linux-x86_64.AppImage kosidhar-protondrive-X.Y.Z-linux-x86_64.tar.gz \
      PKGBUILD SHA256SUMS

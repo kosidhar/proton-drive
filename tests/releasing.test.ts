@@ -22,7 +22,7 @@ describe('the release process is written down for every agent (#510)', () => {
             'packaging/linux/package.sh',
             'packaging/linux/verify-release.sh',
             'sha256sum kosidhar-protondrive-X.Y.Z-*',
-            'gh release create vX.Y.Z --prerelease',
+            'gh release create vX.Y.Z --latest --title "vX.Y.Z"',
             'Not made by or affiliated with Proton AG',
         ]) {
             expect(doc).toContain(step);
@@ -31,6 +31,8 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(doc).toContain('external-drive-ubuntu_sync@0.1.0-alpha');
         expect(doc).toContain('No AI attribution');
         expect(doc).toContain('RUST_VERSION');
+        // Full releases, so the newest is Latest in the sidebar (#596)
+        expect(doc).not.toContain('--prerelease');
     });
 
     test('CLAUDE.md points to RELEASING.md and says how to install on the owner\'s laptop, backup first', () => {
