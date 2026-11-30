@@ -17899,6 +17899,20 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(await readFile(d.local('Show/E07/new.jpg'), 'utf8')).toBe('new art');
         });
 
+        test('while a change of the engine\'s to Proton Drive is under way, nothing is fetched ahead: it could land unseen', async () => {
+            const d = await syncing(4);
+            let release!: () => void;
+            const underWay = d.engine.changingProtonDrive(() => new Promise<void>((resolve) => (release = resolve)));
+            await d.engine.reconcileNow();
+            expect(d.seen.most).toBe(1);
+            expect(d.seen.listed.length).toBe(14); // each folder once, by the pass itself
+            release();
+            await underWay;
+            d.seen.most = 0;
+            await d.engine.reconcileNow();
+            expect(d.seen.most).toBeGreaterThan(1); // once it is over, they are again
+        });
+
         test('a folder ignored is not even listed ahead', async () => {
             const d = await syncing(4);
             stateDb.updateSettings({ ignorePatterns: ['Show/E03', 'Show/E03/**'] });
@@ -18100,6 +18114,165 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 });
             }
         }
+
+        // Changed here while the pass is busy in A, after it fetched Z's listing ahead, and sent to Proton Drive at once by
+        // the watcher, with no event come in (Proton Drive's own come every 30 s at best): `change` makes it here and says
+        // what the watcher reports. `afterPass` is how each of `watch` was the moment the pass was over.
+        const changedHereWhileInA = async (
+            ahead: number,
+            change: (local: (rel: string) => string, d: ReturnType<typeof makeMockDrive>, engine: ProtonDriveSyncEngine) => Promise<string[]>,
+            watch: string[],
+        ) => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, ahead);
+            for (const rel of ['A/a.txt', 'Z/F/f.txt', 'Z/keep.txt']) d.add(rel, path.posix.basename(rel));
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            d.add('A/new.txt', 'new');
+            d.calls.downloads.length = 0;
+            const seen = countListings(d, 0);
+            let listedBeforeChange: string[] = [];
+            const download = (d.sdk as any).getFileRevisionDownloader;
+            (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                if (revision.startsWith(d.uid('A/new.txt'))) {
+                    listedBeforeChange = [...seen.listed];
+                    for (const rel of await change(local, d, engine)) await (engine as any).handleLocalFileChange(rel);
+                }
+                return download(revision, ...rest);
+            };
+            await engine.reconcileNow();
+            const afterPass = Object.fromEntries(
+                watch.map((rel) => {
+                    let here = true;
+                    try {
+                        lstatSync(local(rel));
+                    } catch {
+                        here = false;
+                    }
+                    return [rel, { here, recorded: !!stateDb.getItemByPath(rel) }];
+                }),
+            );
+            return { d, engine, local, listedBeforeChange, afterPass };
+        };
+        for (const ahead of [0, 4]) {
+            const how = ahead ? 'fetched ahead' : 'listed in its turn';
+
+            test(`a folder deleted here while the pass is in an earlier folder is trashed, and neither made again nor recorded (${how})`, async () => {
+                const r = await changedHereWhileInA(
+                    ahead,
+                    async (local) => {
+                        await rm(local('Z/F'), { recursive: true });
+                        return ['Z/F'];
+                    },
+                    ['Z/F', 'Z/F/f.txt'],
+                );
+                if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z')); // an old listing still shows F
+                expect(r.d.calls.trashed.flat()).toContain(r.d.uid('Z/F')); // the user's delete
+                expect(r.afterPass).toEqual({ 'Z/F': { here: false, recorded: false }, 'Z/F/f.txt': { here: false, recorded: false } });
+                expect(r.d.calls.downloads).not.toContain('Z/F/f.txt');
+                expect(await readFile(r.local('Z/keep.txt'), 'utf8')).toBe('keep.txt');
+            });
+
+            test(`a folder renamed here while the pass is in an earlier folder is at its new name only, recorded there (${how})`, async () => {
+                const r = await changedHereWhileInA(
+                    ahead,
+                    async (local) => {
+                        await rename(local('Z/F'), local('Z/G'));
+                        return ['Z/F', 'Z/G'];
+                    },
+                    ['Z/F', 'Z/F/f.txt', 'Z/G', 'Z/G/f.txt'],
+                );
+                if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                expect(r.afterPass).toEqual({
+                    'Z/F': { here: false, recorded: false },
+                    'Z/F/f.txt': { here: false, recorded: false },
+                    'Z/G': { here: true, recorded: true },
+                    'Z/G/f.txt': { here: true, recorded: true },
+                });
+                expect(r.d.calls.downloads).not.toContain('Z/F/f.txt');
+                expect(await readFile(r.local('Z/G/f.txt'), 'utf8')).toBe('f.txt');
+            });
+
+            test(`a change made in this process outside the engine, told through changingProtonDrive, is as one of its own (${how})`, async () => {
+                // As the control socket's mkdir is; here Z/F trashed, straight through the SDK: the pass finds it gone there
+                const r = await changedHereWhileInA(
+                    ahead,
+                    async (_local, d, engine) => {
+                        await engine.changingProtonDrive(async () => {
+                            for await (const _ of d.sdk.trashNodes([d.uid('Z/F')])) {
+                                // trashed
+                            }
+                        });
+                        return [];
+                    },
+                    ['Z/F', 'Z/F/f.txt'],
+                );
+                if (ahead) expect(r.listedBeforeChange).toContain(r.d.uid('Z'));
+                expect(r.afterPass).toEqual({ 'Z/F': { here: false, recorded: false }, 'Z/F/f.txt': { here: false, recorded: false } });
+            });
+        }
+
+        // A deeper tree, 2 ahead: the root's P, Q, R and S, each with 3 subfolders of a file. Q's and R's listings, fetched ahead
+        // as the pass goes into P, are slow (held until `releaseAfterMs`), so the 2 turns are busy and those P's subfolders
+        // fetch ahead wait for one when the pass gets to them, or is paused.
+        const deeper = async () => {
+            const d = makeMockDrive();
+            const engine = engineFor(d, 2);
+            for (const top of ['P', 'Q', 'R', 'S']) for (let i = 0; i < 3; i++) d.add(`${top}/x${i}/f.txt`, `${top}${i}`);
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const list = (d.sdk as any).iterateFolderChildren.bind(d.sdk);
+            const seen = { asked: 0, done: 0, inFlight: 0, listed: [] as string[], onAsk: (_uid: string) => {} };
+            let release!: () => void;
+            const released = new Promise<void>((resolve) => (release = resolve));
+            (d.sdk as any).iterateFolderChildren = async function* (parent: any) {
+                const uid = typeof parent === 'string' ? parent : parent.uid;
+                seen.asked += 1;
+                seen.inFlight += 1;
+                seen.listed.push(uid);
+                seen.onAsk(uid);
+                try {
+                    if (uid === d.uid('Q') || uid === d.uid('R')) await released;
+                    yield* list(parent);
+                } finally {
+                    seen.inFlight -= 1;
+                    seen.done += 1;
+                }
+            };
+            return { d, engine, seen, releaseAfter: (ms: number) => setTimeout(release, ms) };
+        };
+
+        test('a listing still waiting for its turn when the pass gets to its folder is never asked for: each folder listed once', async () => {
+            const { engine, seen, releaseAfter } = await deeper();
+            releaseAfter(50);
+            await engine.reconcileNow();
+            expect(new Set(seen.listed).size).toBe(seen.listed.length);
+            expect(seen.listed.length).toBe(17); // the root, its 4 and their 12
+            for (const top of ['P', 'Q', 'R', 'S']) {
+                for (let i = 0; i < 3; i++) expect(await readFile(path.join(engine.localRoot(), `${top}/x${i}/f.txt`), 'utf8')).toBe(`${top}${i}`);
+            }
+        });
+
+        test('paused with listings waiting for their turn: none of them is asked for, and nothing goes out once the pass is over', async () => {
+            const { d, engine, seen, releaseAfter } = await deeper();
+            let pausedAt = -1;
+            seen.onAsk = (uid) => {
+                if (uid === d.uid('P/x0')) {
+                    stateDb.updateSettings({ paused: true, pausedUntil: null }); // P/x1 and P/x2 wait for a turn
+                    pausedAt = seen.asked;
+                    releaseAfter(50);
+                }
+            };
+            await engine.reconcileNow();
+            const atEnd = { asked: seen.asked, done: seen.done, inFlight: seen.inFlight };
+            await Bun.sleep(100);
+            expect(pausedAt).toBeGreaterThan(0);
+            expect(seen.listed.slice(pausedAt)).toEqual([]); // none asked for once paused
+            expect(atEnd).toEqual({ asked: pausedAt, done: pausedAt, inFlight: 0 }); // Q's and R's in before the pass was over
+            expect({ asked: seen.asked, done: seen.done }).toEqual({ asked: pausedAt, done: pausedAt });
+            stateDb.updateSettings({ paused: false, pausedUntil: null });
+        });
     });
 
     describe('a file deleted while its folder downloads is never downloaded (#179)', () => {

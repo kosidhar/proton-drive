@@ -26,7 +26,7 @@ pre-release.
 ### Changed
 
 - A sync pass downloads up to 6 new files of a folder at once instead of one after another: a first sync, a kept folder or a folder of many small files comes down several times faster. Anything else (edits, moves, deletes, conflicts) is still taken one at a time, in its order (#560).
-- A sync pass fetches the listings of the next 4 subfolders it goes into ahead, while it is busy with the one before them: a tree of many small folders (a show's episodes, a game) syncs faster, and a pass after a restart reaches new files sooner. A listing fetched ahead is used only if it is at most 5 seconds old and no change has come in from Proton Drive since; otherwise the folder is listed again when the pass gets there. Each listing is still recorded and acted on when the pass reaches its folder (#561).
+- A sync pass fetches the listings of the next 4 subfolders it goes into ahead, while it is busy with the one before them: a tree of many small folders (a show's episodes, a game) syncs faster, and a pass after a restart reaches new files sooner. A listing fetched ahead is used only if it is at most 5 seconds old and nothing has changed in Proton Drive since, as far as the app can tell (a change it made itself, or one Proton Drive has told it of); otherwise the folder is listed again when the pass gets there. Each listing is still recorded and acted on when the pass reaches its folder (#561).
 
 ## [0.1.3] - 2026-11-26
 

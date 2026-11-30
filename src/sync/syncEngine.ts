@@ -35,6 +35,7 @@ import { AvailabilityPolicy, type ItemAvailability } from './availability';
 import { DownloadWatch } from './downloadWatch';
 import { problemWithBlockedApps } from './settingsRules';
 import { Slots } from './slots';
+import { type CloudChangeWatch, watchCloudChanges } from './cloudChanges';
 import { StateEvents } from './stateEvents';
 import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
 import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName } from './conflictResolver';
@@ -116,8 +117,9 @@ const LOCAL_CHANGE_CONCURRENCY = 6;
 // to its folder, in the pass's own order. Few, as each is held until then, and is of use only if it is still fresh then.
 const LISTINGS_AHEAD = 4;
 // A listing fetched ahead is used only if it was asked for at most this long before the pass gets to its folder, and no
-// event from Proton Drive has come in since; otherwise the folder is listed again then. So it is at most this much older
-// than one asked for then, as the listing a folder's last items are synced by is when its first take that long.
+// change of Proton Drive has been seen since (see freshListingAhead); otherwise the folder is listed again then. So it is
+// at most this much older than one asked for then, as the listing a folder's last items are synced by is when its first
+// take that long. A change made elsewhere whose event has yet to come in can still be missed within it (#591).
 const LISTING_AHEAD_MAX_AGE_MS = 5_000;
 // How many new files a sync pass downloads at once in one folder: a file Proton Drive has that this computer has neither
 // a copy nor a record of. Each costs round trips before its first byte, so one at a time leaves the connection idle on
@@ -379,13 +381,14 @@ const AVAILABILITY_ACTIONS: readonly string[] = ['pin', 'free', 'hide', 'unhide'
 const ONLINE_ONLY_CRAWL_EVERY = 10;
 // The listing of a subfolder a sync pass goes into next, fetched ahead of it (see LISTINGS_AHEAD). `children` is null if
 // it was never asked for (the pass got there first, moved on, or was paused or ended) or failed: the pass lists the folder
-// itself then. `askedAt` and `eventsAt` are the clocks and the count of Proton Drive's events when it was asked for.
+// itself then. `askedAt` and `changesAt` are the clocks and the count of changes to Proton Drive (cloudChangesSeen) when
+// it was asked for.
 interface ListingAhead {
     node: NodeEntity;
     started: boolean;
     cancelled: boolean;
     askedAt: ListingAheadClocks;
-    eventsAt: number;
+    changesAt: number;
     children: Promise<NodeEntity[] | null>;
 }
 
@@ -480,9 +483,24 @@ export class ProtonDriveSyncEngine {
     private readonly listingsAhead: number;
     private readonly listingAheadSlots: Slots;
     private readonly listingAheadNow: () => ListingAheadClocks;
-    // Events from Proton Drive come in so far: a listing fetched ahead is not used once one has come in since it was
-    // asked for (see freshListingAhead)
-    private driveEventsReceived = 0;
+    // Changes to Proton Drive seen so far: each event come in from it, and the start and the end of each change this
+    // engine makes to it (see watchCloudChanges), with how many of those are under way. A listing fetched ahead is not
+    // asked for while one is, nor used once one has begun or ended, or an event come in, since it was (see
+    // freshListingAhead): Proton Drive's own events come in every 30 s at best, too late to tell of what this engine did.
+    private cloudChangesSeen = 0;
+    private ownChangesRunning = 0;
+    private readonly ownChanges: CloudChangeWatch = {
+        began: () => {
+            this.cloudChangesSeen += 1;
+            this.ownChangesRunning += 1;
+        },
+        ended: () => {
+            this.ownChangesRunning -= 1;
+            this.cloudChangesSeen += 1;
+        },
+    };
+    // What the engine reads from and changes in Proton Drive: the SDK's client, with its changes watched as above
+    private readonly sdk: ProtonDriveClient;
     // New files a sync pass downloads at once (see NEW_DOWNLOAD_CONCURRENCY)
     private readonly newDownloadSlots: Slots;
     private readonly localWaiting = new Map<string, Promise<void>>();
@@ -590,7 +608,7 @@ export class ProtonDriveSyncEngine {
     private diskReadRunning: number | null = null;
 
     constructor(
-        private readonly sdk: ProtonDriveClient,
+        sdk: ProtonDriveClient,
         private readonly eventsManager: EventsManager,
         private readonly auth: { isLoggedIn(): boolean },
         private readonly stateDb: SyncStateDatabase,
@@ -635,6 +653,7 @@ export class ProtonDriveSyncEngine {
             };
         } = {},
     ) {
+        this.sdk = watchCloudChanges(sdk, this.ownChanges);
         this.index = new RemoteIndex(this.stateDb.connection);
         this.docs = new DocNodes(this.stateDb.connection);
         this.index.onFoldersRemoved = (uids) => this.docs.removeInFolders(uids); // #436
@@ -3993,10 +4012,21 @@ export class ProtonDriveSyncEngine {
         this.settlingFiles.delete(relPath);
     }
 
+    // A change to Proton Drive made in this process outside the engine, straight through the SDK (a folder made from the
+    // control socket): seen as one of its own, from its start until it is over (see cloudChangesSeen)
+    async changingProtonDrive<T>(change: () => Promise<T>): Promise<T> {
+        this.ownChanges.began();
+        try {
+            return await change();
+        } finally {
+            this.ownChanges.ended();
+        }
+    }
+
     private async handleRemoteDriveEvent(event: DriveEvent): Promise<void> {
         // Counted as soon as it comes in, whatever is done with it: Proton Drive changed, so no listing fetched before it
         // is used (see freshListingAhead)
-        this.driveEventsReceived += 1;
+        this.cloudChangesSeen += 1;
         if (this.holding()) {
             return; // The pass after the move, at start(), catches up
         }
@@ -9327,15 +9357,16 @@ export class ProtonDriveSyncEngine {
 
     // Asks for the listing of a subfolder a sync pass goes into next, ahead of it (see LISTINGS_AHEAD), once one of the
     // LISTINGS_AHEAD turns is free. Not if, by then, the pass has got there or gone past it, is paused, or has ended, nor
-    // if the engine is stopping or held, or the folder is now ignored or hidden: then, as when it fails (a rate limit, say,
-    // which may well be over when the pass gets there), there is none, and the pass lists the folder itself.
+    // if the engine is stopping or held, the folder is now ignored or hidden, or a change of this engine's to Proton Drive
+    // is under way: then, as when it fails (a rate limit, say, which may well be over when the pass gets there), there is
+    // none, and the pass lists the folder itself.
     private fetchListingAhead(node: NodeEntity, relPath: string): ListingAhead {
         const listing: ListingAhead = {
             node,
             started: false,
             cancelled: false,
             askedAt: { wall: 0, monotonic: 0 },
-            eventsAt: 0,
+            changesAt: 0,
             children: Promise.resolve(null),
         };
         listing.children = this.listingAheadSlots.run(async () => {
@@ -9347,13 +9378,14 @@ export class ProtonDriveSyncEngine {
                     this.holding() ||
                     settings.paused ||
                     matchesIgnorePatterns(relPath, settings.ignorePatterns) ||
-                    this.policy.hiddenBy(relPath)?.hide === 'hidden'
+                    this.policy.hiddenBy(relPath)?.hide === 'hidden' ||
+                    this.ownChangesRunning > 0 // It couldn't be used (see freshListingAhead)
                 ) {
                     return null;
                 }
                 listing.started = true;
                 listing.askedAt = this.listingAheadNow();
-                listing.eventsAt = this.driveEventsReceived;
+                listing.changesAt = this.cloudChangesSeen;
                 return await listFolderChildren(this.sdk, node);
             } catch (error: unknown) {
                 this.logger.debug(`Could not list ${relPath} ahead; listed again when the pass gets there: ${error}`);
@@ -9364,8 +9396,10 @@ export class ProtonDriveSyncEngine {
     }
 
     // A listing fetched ahead, if it may be used as the folder's listing now: of this very folder, and asked for at most
-    // LISTING_AHEAD_MAX_AGE_MS ago with no event from Proton Drive come in since. Anything else may have changed in it since:
-    // an item moved or trashed elsewhere, which an old listing would have the pass trash, move back or bring back here.
+    // LISTING_AHEAD_MAX_AGE_MS ago, with no change of Proton Drive seen since: no event come in, and no change of this
+    // engine's begun or ended (none was under way when it was asked for, so none ran meanwhile). Anything else may have
+    // changed in it since: an item moved elsewhere, trashed, or deleted or renamed here and so trashed there, which an old
+    // listing would have the pass trash, move back, or bring back here with a record.
     // Its age is the larger of the two clocks' (a sleep of the computer moves only the wall clock, and events from while it
     // slept come in after it wakes), and one the wall clock was set back across is taken as too old.
     private freshListingAhead(listing: ListingAhead, folder: NodeEntity, children: NodeEntity[] | null): NodeEntity[] | null {
@@ -9375,7 +9409,7 @@ export class ProtonDriveSyncEngine {
         if (
             children === null ||
             listing.node.uid !== folder.uid ||
-            listing.eventsAt !== this.driveEventsReceived ||
+            listing.changesAt !== this.cloudChangesSeen ||
             wallAge < 0 ||
             Math.max(wallAge, monotonicAge) > LISTING_AHEAD_MAX_AGE_MS
         ) {
