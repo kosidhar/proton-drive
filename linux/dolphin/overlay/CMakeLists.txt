@@ -16,11 +16,11 @@ add_library(protondrive_overlay_core STATIC)
 target_sources(protondrive_overlay_core PRIVATE src/emblems.cpp src/emblems.h src/paths.cpp src/paths.h src/httpreply.cpp src/httpreply.h src/logging.cpp src/logging.h src/daemonclient.cpp src/daemonclient.h src/overlaymodel.cpp src/overlaymodel.h)
 target_include_directories(protondrive_overlay_core PUBLIC src)
 target_link_libraries(protondrive_overlay_core PUBLIC Qt6::Core Qt6::Network)
-set_target_properties(protondrive_overlay_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(protondrive_overlay_core PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 # The module Dolphin loads from kf6/overlayicon
 add_library(protondrive_overlay MODULE src/plugin.cpp src/plugin.h)
-set_target_properties(protondrive_overlay PROPERTIES PREFIX "" OUTPUT_NAME protondrive_overlay)
+set_target_properties(protondrive_overlay PROPERTIES PREFIX "" OUTPUT_NAME protondrive_overlay CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(protondrive_overlay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}) # for the plugin metadata JSON
 target_link_libraries(protondrive_overlay PRIVATE protondrive_overlay_core Qt6::Gui KF6::KIOCore KF6::CoreAddons)
 

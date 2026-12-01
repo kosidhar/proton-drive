@@ -21,6 +21,7 @@ class OverlayModel : public QObject {
 public:
     static constexpr int kCacheFolders = 256;   // folders whose states are kept, least recently used first out
     static constexpr int kTrackLimit = 20000;   // items kept current, least recently asked first out
+    static constexpr int kRootRetryMaxMs = 60000;  // the longest wait between root asks while the daemon is away
     static constexpr int kMaxRequests = 8;      // states requests out at once (each is a socket in Dolphin's process)
 
     OverlayModel(DaemonClient *client, Timings timings, QObject *parent = nullptr);
@@ -80,11 +81,13 @@ private:
     quint64 m_generation = 1;  // bumped by every reset: answers to requests made before one are old
 
     bool m_rootKnown = false;
+    bool m_virtual = false;  // the drive is a virtual one, mounted or not: ejecting sends no event, so its root is re-checked
     bool m_hidden = false;  // a virtual drive that isn't mounted: what is at its path isn't the drive
     QString m_syncDir;
     QString m_drivePrefix;  // m_syncDir with a trailing '/'
     bool m_rootAsking = false;
     QTimer m_rootRetry;
+    int m_rootDelay = 0;  // the wait before the next ask after a failure: rootRetryMs, doubling to kRootRetryMaxMs
 
     bool m_streamUp = false;
 

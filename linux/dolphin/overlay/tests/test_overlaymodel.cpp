@@ -152,6 +152,52 @@ private Q_SLOTS:
         QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
     }
 
+    void anEjectNoticedWhileTheStreamIsUpTakesTheEmblemAwayAndMountingBringsItBack() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", true));
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+        // Ejected: the daemon sends no event, so the periodic root check is what notices
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", false));
+        QTRY_COMPARE_WITH_TIMEOUT(r.spy.size(), 2, 800);  // within 2 x rootRetryMs
+        QCOMPARE(r.emittedPath(1), in("a"));
+        QCOMPARE(r.emittedOverlays(1), QStringList());
+        const int states = statesAsked(r.d);
+        QVERIFY(r.model.overlaysFor(in("a")).isEmpty());
+        QTest::qWait(300);
+        QCOMPARE(statesAsked(r.d), states);  // none after it
+        // Mounted again
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", true));
+        QTRY_COMPARE_WITH_TIMEOUT(r.spy.size(), 3, 2000);
+        QCOMPARE(r.emittedPath(2), in("a"));
+        QCOMPARE(r.emittedOverlays(2), QStringList{kLocal});
+    }
+    void aPlainDriveIsNotCheckedAgain() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        QVERIFY(learnRoot(r));
+        QTest::qWait(1000);  // 2.5 x rootRetryMs
+        QCOMPARE(asked(r.d, "/fm/root"), 1);
+    }
+    void withNoDaemonTheRootIsAskedAtGrowingIntervals() {
+        Timings t = quick();
+        t.rootRetryMs = 100;
+        Rig r(t);  // no /fm/root reply: refused each time
+        r.model.overlaysFor(in("a"));
+        QElapsedTimer clock;
+        clock.start();
+        QList<qint64> at;
+        for (int n = 1; n <= 4; ++n) {
+            QVERIFY(QTest::qWaitFor([&] { return asked(r.d, "/fm/root") >= n; }, 5000));
+            at << clock.elapsed();
+        }
+        const qint64 first = at[1] - at[0], second = at[2] - at[1], third = at[3] - at[2];  // about 100, 200, 400 ms
+        QVERIFY2(first >= 80 && second >= 150 && third >= 300, qPrintable(QString::number(first) + " " + QString::number(second) + " " + QString::number(third)));
+    }
+
     // --- which paths ---
     void pathsOutsideTheDriveOrTheDriveItselfShowNothing() {
         Rig r;

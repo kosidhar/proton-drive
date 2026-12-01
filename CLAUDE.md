@@ -11,7 +11,7 @@ These rules apply to every person and every AI agent working here. `AGENTS.md` a
 ## Where things are
 
 - Specs: `docs/superpowers/specs/`. Plans, one per stage: `docs/superpowers/plans/`.
-- Daemon (Bun/TypeScript): `src/`. GUI (Rust/egui): `native-gui/`. Virtual drive helper (Rust/FUSE): `native-vfs/`. Tray and file manager extensions (Python): `linux/`.
+- Daemon (Bun/TypeScript): `src/`. GUI (Rust/egui): `native-gui/`. Virtual drive helper (Rust/FUSE): `native-vfs/`. Tray and file manager extensions (Python): `linux/`. Dolphin overlay plugin (C++/Qt, KF6): `linux/dolphin/overlay/`.
 
 ## Checks
 

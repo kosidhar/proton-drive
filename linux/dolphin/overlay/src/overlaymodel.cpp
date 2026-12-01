@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QJsonObject>
 #include <QPointer>
+#include <algorithm>
 
 namespace {
 
@@ -34,10 +35,10 @@ void addWithin(QSet<QString> &out, const Hash &hash, const QString &top, const Q
 }  // namespace
 
 OverlayModel::OverlayModel(DaemonClient *client, Timings timings, QObject *parent)
-    : QObject(parent), m_client(client), m_t(std::move(timings)) {
+    : QObject(parent), m_client(client), m_t(std::move(timings)), m_rootDelay(m_t.rootRetryMs) {
     m_rootRetry.setSingleShot(true);
     connect(&m_rootRetry, &QTimer::timeout, this, [this] {
-        if (!rootVisible() && !m_tracked.isEmpty()) askRoot();
+        if (!m_tracked.isEmpty() && (!rootVisible() || m_virtual)) askRoot();
     });
     connect(m_client, &DaemonClient::changed, this, &OverlayModel::onChanged);
     connect(m_client, &DaemonClient::reset, this, &OverlayModel::onReset);
@@ -60,6 +61,7 @@ QStringList OverlayModel::overlaysFor(const QString &localPath) {
         askRoot();  // mounting sends no event: the root is checked again
         return {};
     }
+    if (m_virtual) askRoot();  // ejecting sends no event either: the root is checked again every rootRetryMs
     QString emblem;
     bool fresh = false;
     const auto entry = m_cache.find(folder);
@@ -97,13 +99,16 @@ void OverlayModel::onRoot(quint64 generation, const std::optional<QJsonDocument>
     const QString syncDir = root.value(QStringLiteral("syncDir")).toString();
     if (!QDir::isAbsolutePath(syncDir)) {
         qCDebug(overlayLog) << "No sync folder from the daemon (status" << status << "); asking again later";
-        m_rootRetry.start(m_t.rootRetryMs);
+        m_rootRetry.start(m_rootDelay);
+        m_rootDelay = std::min(m_rootDelay * 2, std::max(kRootRetryMaxMs, m_t.rootRetryMs));
         return;
     }
+    m_rootDelay = m_t.rootRetryMs;
     const QString clean = QDir::cleanPath(syncDir);
-    const bool hidden = root.value(QStringLiteral("mode")).toString() == QLatin1String("virtual") &&
-                        !root.value(QStringLiteral("mounted")).toBool();
-    if (hidden) m_rootRetry.start(m_t.rootRetryMs);
+    const bool isVirtual = root.value(QStringLiteral("mode")).toString() == QLatin1String("virtual");
+    const bool hidden = isVirtual && !root.value(QStringLiteral("mounted")).toBool();
+    if (isVirtual) m_rootRetry.start(m_t.rootRetryMs);
+    m_virtual = isVirtual;
     if (m_rootKnown && clean == m_syncDir && hidden == m_hidden) return;
     qCDebug(overlayLog) << "The drive is at" << clean << (hidden ? "(not mounted)" : "");
     m_rootKnown = true;
@@ -111,6 +116,11 @@ void OverlayModel::onRoot(quint64 generation, const std::optional<QJsonDocument>
     m_drivePrefix = prefixOf(clean);
     m_hidden = hidden;
     m_cache.clear();
+    if (hidden) {  // answers still on their way are from when it was mounted
+        ++m_generation;
+        for (const QString &queued : m_queue) m_pending.remove(queued);
+        m_queue.clear();
+    }
     refreshTracked();
 }
 
@@ -286,7 +296,9 @@ void OverlayModel::onChanged(const QStringList &paths, const QStringList &subtre
 void OverlayModel::onReset() {
     ++m_generation;
     m_rootKnown = false;
+    m_virtual = false;
     m_hidden = false;
+    m_rootDelay = m_t.rootRetryMs;
     m_syncDir.clear();
     m_drivePrefix.clear();
     m_rootRetry.stop();
