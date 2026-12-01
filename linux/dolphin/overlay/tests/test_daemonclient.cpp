@@ -11,6 +11,9 @@
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTest>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace {
@@ -19,7 +22,7 @@ Timings quick() {
     t.connectMs = 200;
     t.readMs = 200;
     t.eventsIdleMs = 300;
-    t.backoffMs = {40, 80, 300};
+    t.backoffMs = {50, 200, 600};
     return t;
 }
 
@@ -43,6 +46,8 @@ class TestDaemonClient : public QObject {
     Q_OBJECT
 
 private Q_SLOTS:
+    void init() { QTest::failOnWarning(QRegularExpression(QStringLiteral(".*"))); }
+
     void getReturnsTheJsonBodyAndSendsTheExactRequest() {
         FakeDaemon d;
         QVERIFY(d.isListening());
@@ -60,7 +65,7 @@ private Q_SLOTS:
         QTemporaryDir dir;
         DaemonClient c(dir.filePath("protondrive/control.sock"), getuid(), quick());
         Got g;
-        getAndWait(c, "/x", g); 
+        getAndWait(c, "/x", g);
         QVERIFY(!g.body.has_value());
     }
     void getWithoutASocketFails() {
@@ -70,7 +75,38 @@ private Q_SLOTS:
         QFile::setPermissions(f, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         DaemonClient c(f + "/control.sock", getuid(), quick());
         Got g;
-        getAndWait(c, "/x", g);
+        c.get("/x", [&g](std::optional<QJsonDocument> b, int s) {
+            g.called = true;
+            g.body = std::move(b);
+            g.status = s;
+        });
+        QVERIFY2(!g.called, "called back inside get()");
+        QTRY_VERIFY_WITH_TIMEOUT(g.called, 3000);
+        QVERIFY(!g.body.has_value());
+    }
+    void aStaleSocketFileFailsAfterGetReturns() {
+        QTemporaryDir dir;
+        const QString f = dir.filePath("protondrive");
+        QVERIFY(QDir().mkdir(f));
+        QFile::setPermissions(f, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray path = QFile::encodeName(f + "/control.sock");
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);  // bound and never listened on, then closed: the file stays, nobody answers
+        QVERIFY(fd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.constData(), sizeof(addr.sun_path) - 1);
+        QCOMPARE(::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+        ::close(fd);
+        QVERIFY(QFile::exists(f + "/control.sock"));
+        DaemonClient c(f + "/control.sock", getuid(), quick());
+        Got g;
+        c.get("/x", [&g](std::optional<QJsonDocument> b, int s) {
+            g.called = true;
+            g.body = std::move(b);
+            g.status = s;
+        });
+        QVERIFY2(!g.called, "called back inside get()");
+        QTRY_VERIFY_WITH_TIMEOUT(g.called, 3000);
         QVERIFY(!g.body.has_value());
     }
     void getNeverCallsBackInsideGet() {
@@ -84,7 +120,9 @@ private Q_SLOTS:
     void aSilentDaemonTimesOutAfterReadMsAndGetReturnsAtOnce() {
         FakeDaemon d;
         d.setNoAnswer("/slow");
-        DaemonClient c(d.socketPath(), getuid(), quick());
+        Timings tm = quick();
+        tm.readMs = 400;  // not the connect time, so it is the read timer that fires
+        DaemonClient c(d.socketPath(), getuid(), tm);
         Got g;
         QElapsedTimer t;
         t.start();
@@ -97,7 +135,7 @@ private Q_SLOTS:
         QVERIFY(!g.called);
         QTRY_VERIFY_WITH_TIMEOUT(g.called, 3000);
         QVERIFY(!g.body.has_value());
-        QVERIFY(t.elapsed() >= 190);
+        QVERIFY2(t.elapsed() >= 390, qPrintable(QString::number(t.elapsed())));
     }
     void anUntrustedFolderMakesNoConnectionAndWarnsOnce() {
         FakeDaemon d;
@@ -105,7 +143,7 @@ private Q_SLOTS:
                                                       QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther));
         d.setReply("/x", "{}");
         DaemonClient c(d.socketPath(), getuid(), quick());
-        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("isn't private to you")));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("isn't private to you")));  // exactly one
         Got g;
         getAndWait(c, "/x", g);
         QVERIFY(!g.body.has_value());
@@ -206,17 +244,17 @@ private Q_SLOTS:
     }
     void reconnectsFollowTheBackoffAndHelloRestartsIt() {
         FakeDaemon d;
-        DaemonClient c(d.socketPath(), getuid(), quick());  // backoff 40, 80, 300, 300 ...
+        DaemonClient c(d.socketPath(), getuid(), quick());  // backoff 50, 200, 600, 600 ...
         c.startEvents();
         QTRY_COMPARE(d.streamConnectTimes().size(), 1);
-        const int expected[] = {40, 80, 300, 300};
+        const int expected[] = {50, 200, 600, 600};
         for (int i = 0; i < 4; ++i) {
             QTRY_COMPARE(d.openStreams(), 1);
             d.dropStreams();
-            QTRY_COMPARE_WITH_TIMEOUT(d.streamConnectTimes().size(), i + 2, 2000);
+            QTRY_COMPARE_WITH_TIMEOUT(d.streamConnectTimes().size(), i + 2, 3000);
             const auto times = d.streamConnectTimes();
             const qint64 gap = times.at(i + 1) - times.at(i);
-            QVERIFY2(gap >= expected[i] - 5 && gap < expected[i] + 300, qPrintable(QStringLiteral("gap %1 for %2").arg(gap).arg(expected[i])));
+            QVERIFY2(gap >= expected[i] * 9 / 10 && gap < expected[i] + 120, qPrintable(QStringLiteral("gap %1 for %2").arg(gap).arg(expected[i])));
         }
         QTRY_COMPARE(d.openStreams(), 1);
         d.pushEvent(R"({"type":"hello"})");
@@ -225,7 +263,27 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(d.streamConnectTimes().size(), 6, 2000);
         const auto times = d.streamConnectTimes();
         const qint64 gap = times.at(5) - times.at(4);
-        QVERIFY2(gap >= 35 && gap < 250, qPrintable(QStringLiteral("gap after hello %1").arg(gap)));  // the first delay again, not 300 + the 30 ms wait
+        QVERIFY2(gap >= 44 && gap < 170, qPrintable(QStringLiteral("gap after hello %1").arg(gap)));  // the first delay again (50), not 200 or 600
+    }
+    void aStreamRefusedWithAnErrorStatusBacksOffAndRetries() {
+        FakeDaemon d;
+        d.setReply("/fm/events", R"({"error":"no"})", 503);
+        DaemonClient c(d.socketPath(), getuid(), quick());
+        QSignalSpy up(&c, &DaemonClient::streamUp);
+        c.startEvents();
+        QTRY_COMPARE_WITH_TIMEOUT(d.streamConnectTimes().size(), 3, 3000);
+        const auto t = d.streamConnectTimes();
+        QVERIFY2(t.at(1) - t.at(0) >= 44 && t.at(2) - t.at(1) >= 175, "no backoff between the retries");
+        QCOMPARE(up.size(), 0);
+    }
+    void aStreamThatEndsCleanlyBacksOffAndReconnects() {
+        FakeDaemon d;
+        d.setRawReply("/fm/events", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        DaemonClient c(d.socketPath(), getuid(), quick());
+        c.startEvents();
+        QTRY_COMPARE_WITH_TIMEOUT(d.streamConnectTimes().size(), 3, 3000);
+        const auto t = d.streamConnectTimes();
+        QVERIFY2(t.at(1) - t.at(0) >= 44 && t.at(2) - t.at(1) >= 175, qPrintable(QStringLiteral("gaps %1 %2").arg(t.at(1) - t.at(0)).arg(t.at(2) - t.at(1))));
     }
     void aMissingDaemonIsRetriedUntilItAppears() {
         QTemporaryDir dir;
@@ -243,5 +301,5 @@ private Q_SLOTS:
     }
 };
 
-QTEST_MAIN(TestDaemonClient)
+QTEST_GUILESS_MAIN(TestDaemonClient)
 #include "test_daemonclient.moc"

@@ -46,8 +46,15 @@ public:
         QObject::connect(m_socket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError e) {
             if (e != QLocalSocket::PeerClosedError) finish(std::nullopt);  // a close ends in disconnected()
         });
-        m_timer.start(t.connectMs);
-        m_socket->connectToServer(socketPath);
+        // Connecting can fail on the spot (no socket file, nobody listening), so it starts from the event loop: the
+        // callback must never run inside get()
+        QMetaObject::invokeMethod(
+            this,
+            [this, socketPath, connectMs = t.connectMs] {
+                m_timer.start(connectMs);
+                m_socket->connectToServer(socketPath);
+            },
+            Qt::QueuedConnection);
     }
 
 private:

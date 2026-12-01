@@ -51,12 +51,13 @@ void FakeDaemon::onData(QLocalSocket *s) {
     m_requests << request;
     const QList<QByteArray> parts = request.left(request.indexOf("\r\n")).split(' ');
     const QByteArray target = parts.value(1);
-    if (target == "/fm/events") {
+    if (target == "/fm/events" && !m_replies.contains(target)) {
         m_streamTimes << m_clock.elapsed();
         s->write("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         m_streams << QPointer<QLocalSocket>(s);
         return;
     }
+    if (target == "/fm/events") m_streamTimes << m_clock.elapsed();
     const Reply r = m_replies.value(target, Reply{"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", false});
     if (r.silent) return;
     s->write(r.wire);
