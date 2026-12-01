@@ -7,7 +7,7 @@ set(CMAKE_AUTOMOC ON)
 add_compile_options(-Wall -Wextra -Wpedantic)
 enable_testing()
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Network Test)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Test)
 find_package(KF6KIO 6.13 REQUIRED)
 find_package(KF6CoreAddons 6.13 REQUIRED)
 
@@ -22,7 +22,7 @@ set_target_properties(protondrive_overlay_core PROPERTIES POSITION_INDEPENDENT_C
 add_library(protondrive_overlay MODULE src/plugin.cpp src/plugin.h)
 set_target_properties(protondrive_overlay PROPERTIES PREFIX "" OUTPUT_NAME protondrive_overlay)
 target_include_directories(protondrive_overlay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}) # for the plugin metadata JSON
-target_link_libraries(protondrive_overlay PRIVATE protondrive_overlay_core KF6::KIOCore KF6::CoreAddons)
+target_link_libraries(protondrive_overlay PRIVATE protondrive_overlay_core Qt6::Gui KF6::KIOCore KF6::CoreAddons)
 
 # add_overlay_test(name source): a test linked to the core, with the repo's linux/ folder as FIXTURES_DIR
 function(add_overlay_test name source)
