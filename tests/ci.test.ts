@@ -23,6 +23,7 @@ describe('CI workflow (#518)', () => {
             'bunx tsc --noEmit',
             'python3 linux/nautilus/test_proton_drive_nautilus.py',
             'python3 linux/tray/test_proton_drive_tray.py',
+            'linux/dolphin/overlay/check.sh',
         ]) {
             expect(claude).toContain(check);
             expect(ci).toContain(check);
