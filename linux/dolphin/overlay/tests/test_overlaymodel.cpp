@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSignalSpy>
 #include <QTest>
 #include <QUrl>
@@ -304,11 +305,13 @@ private Q_SLOTS:
         // The daemon restarts: the stream drops, comes back, and says hello
         r.d.dropStreams();
         r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("pinned")}}));
+        QTRY_COMPARE(r.spy.size(), 2);  // no emblem while it's gone
+        QCOMPARE(r.emittedOverlays(1), QStringList());
         QTRY_COMPARE(r.d.streamConnectTimes().size(), 2);
         QTRY_COMPARE(r.d.openStreams(), 1);
         r.d.pushEvent(R"({"type":"hello","syncDir":"/home/u/ProtonDrive","mode":"plain"})");
-        QTRY_COMPARE(r.spy.size(), 2);
-        QCOMPARE(r.emittedOverlays(1), QStringList{QStringLiteral("emblem-protondrive-pinned")});
+        QTRY_COMPARE(r.spy.size(), 3);
+        QCOMPARE(r.emittedOverlays(2), QStringList{QStringLiteral("emblem-protondrive-pinned")});
         QCOMPARE(asked(r.d, "/fm/root"), 2);
     }
     void aChangeWhileTheFolderIsBeingFetchedIsFetchedAgain() {
@@ -353,6 +356,78 @@ private Q_SLOTS:
         QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
         QTest::qWait(50);
         QCOMPARE(r.spy.size(), 1);
+    }
+    // One plugin serves every view (tabs, split panes, the Folders panel): a view asking during a refetch is given
+    // nothing, and when the refetch then brings nothing either, the views still showing the old emblem must hear of it
+    void anAskDuringARefetchLeavesNoOtherViewWithAnOldEmblem_data() {
+        QTest::addColumn<QByteArray>("body");
+        QTest::addColumn<int>("status");
+        QTest::newRow("the refetch fails") << QByteArray(R"({"error":"busy"})") << 503;
+        QTest::newRow("the refetch has no emblem") << statesJson(kDrive, {{"a", QJsonValue::Null}}) << 200;
+    }
+    void anAskDuringARefetchLeavesNoOtherViewWithAnOldEmblem() {
+        QFETCH(QByteArray, body);
+        QFETCH(int, status);
+        Rig r(patient());
+        r.d.setReply("/fm/root", rootJson());
+        const QByteArray target = statesTarget(kDrive);
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(r.spy.size(), 1);  // every view shows it
+        r.d.setReply(target, body, status);
+        r.d.hold(target);
+        r.d.pushEvent(R"({"type":"changed","paths":["/home/u/ProtonDrive/a"],"subtrees":[]})");
+        QTRY_COMPARE(asked(r.d, target), 2);
+        QVERIFY(r.model.overlaysFor(in("a")).isEmpty());  // one view asks again meanwhile
+        r.d.release(target);
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedPath(1), in("a"));
+        QCOMPARE(r.emittedOverlays(1), QStringList());
+    }
+    void anAskBetweenAResetAndAnUnmountedRootLeavesNoOtherViewWithAnOldEmblem() {
+        Rig r(patient());
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(r.spy.size(), 1);  // every view shows it
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", false));
+        r.d.hold("/fm/root");
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"virtual"})");
+        QTRY_COMPARE(asked(r.d, "/fm/root"), 2);
+        QVERIFY(r.model.overlaysFor(in("a")).isEmpty());  // one view asks again before the root is known
+        r.d.release("/fm/root");  // not mounted
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedPath(1), in("a"));
+        QCOMPARE(r.emittedOverlays(1), QStringList());
+    }
+    void losingTheStreamTakesTheEmblemsAwayUntilHelloBringsThemBack() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        const QByteArray target = statesTarget(kDrive);
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("downloaded")}, {"b", QJsonValue::Null}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        r.model.overlaysFor(in("b"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        // The daemon goes away: the stream drops and states are refused
+        r.d.setReply(target, R"({"error":"gone"})", 503);
+        r.d.dropStreams();
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedPath(1), in("a"));
+        QCOMPARE(r.emittedOverlays(1), QStringList());
+        QVERIFY(r.model.overlaysFor(in("a")).isEmpty());  // asked again: fetched, and refused
+        QTRY_COMPARE(asked(r.d, target), 2);
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 2);  // b had none to take away
+        // It comes back and says hello
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("downloaded")}, {"b", QJsonValue::Null}}));
+        QTRY_COMPARE(r.d.openStreams(), 1);
+        r.d.pushEvent(R"({"type":"hello","syncDir":"/home/u/ProtonDrive","mode":"plain"})");
+        QTRY_COMPARE(r.spy.size(), 3);
+        QCOMPARE(r.emittedPath(2), in("a"));
+        QCOMPARE(r.emittedOverlays(2), QStringList{kLocal});
     }
     void withoutAStreamAFolderIsFetchedAgainAfterStaleMs() {
         Rig r;
@@ -402,28 +477,53 @@ private Q_SLOTS:
         QCOMPARE(asked(r.d, statesTarget(folder(0))), 1);
         QCOMPARE(asked(r.d, statesTarget(folder(2))), 1);
     }
-    void trackingStopsAt20000ItemsAndLaterAsksStillAnswer() {
+    void trackingKeepsThe20000MostRecentlyAskedItems() {
         Rig r;
         r.d.setReply("/fm/root", rootJson());
-        const QString a = in("A"), b = in("B");
-        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("online-only")}}));
-        r.d.setReply(statesTarget(b), statesJson(b, {{"x", state("downloaded")}}));
+        const QString o = in("O"), a = in("A");
+        auto inO = [&](const char *name) { return o + QLatin1Char('/') + QString::fromLatin1(name); };
+        auto inA = [&](int i) { return a + QStringLiteral("/f%1").arg(i); };
+        r.d.setReply(statesTarget(o), statesJson(o, {{"o0", state("online-only")}, {"o1", state("online-only")}, {"o2", state("online-only")}}));
+        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("online-only")}, {"f1", state("online-only")}}));
         QVERIFY(streamUp(r));
-        for (int i = 0; i < 20000; ++i) r.model.overlaysFor(a + QStringLiteral("/f%1").arg(i));
-        QTRY_COMPARE(r.spy.size(), 1);
-        QVERIFY(r.model.overlaysFor(b + QStringLiteral("/x")).isEmpty());  // past the limit: still answered when it comes
-        QTRY_COMPARE(r.spy.size(), 2);
-        QCOMPARE(r.emittedPath(1), b + QStringLiteral("/x"));
-        QCOMPARE(r.model.overlaysFor(b + QStringLiteral("/x")), QStringList{kLocal});  // and from the cache
-        QCOMPARE(asked(r.d, statesTarget(b)), 1);
-        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("downloaded")}}));
-        r.d.setReply(statesTarget(b), statesJson(b, {{"x", state("online-only")}}));
-        r.d.pushEvent(R"({"type":"changed","paths":["/home/u/ProtonDrive/A/f0","/home/u/ProtonDrive/B/x"],"subtrees":[]})");
-        QTRY_COMPARE(r.spy.size(), 3);  // f0 is followed
-        QCOMPARE(r.emittedPath(2), a + QStringLiteral("/f0"));
+        for (const char *name : {"o0", "o1", "o2"}) r.model.overlaysFor(inO(name));
+        QTRY_COMPARE(r.spy.size(), 3);
+        for (int i = 0; i < 19997; ++i) r.model.overlaysFor(inA(i));  // 20,000 now
+        QCOMPARE(r.model.overlaysFor(inO("o0")), QStringList{kCloud});  // asked again: the most recent
+        for (int i = 19997; i < 20000; ++i) r.model.overlaysFor(inA(i));  // 3 past the limit: o1, o2 and f0 go
+        QTRY_COMPARE(r.spy.size(), 5);  // f0 and f1 (f0 still waited for the answer)
+        r.d.setReply(statesTarget(o), statesJson(o, {{"o0", state("downloaded")}, {"o1", state("downloaded")}, {"o2", state("downloaded")}}));
+        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("downloaded")}, {"f1", state("downloaded")}, {"f19999", state("downloaded")}}));
+        r.d.pushEvent(R"({"type":"changed","paths":["/home/u/ProtonDrive/O/o0","/home/u/ProtonDrive/O/o1","/home/u/ProtonDrive/O/o2",)"
+                      R"("/home/u/ProtonDrive/A/f0","/home/u/ProtonDrive/A/f1","/home/u/ProtonDrive/A/f19999"],"subtrees":[]})");
+        QTRY_COMPARE(r.spy.size(), 8);  // those still followed
+        QSet<QString> updated;
+        for (qsizetype i = 5; i < 8; ++i) {
+            updated.insert(r.emittedPath(i));
+            QCOMPARE(r.emittedOverlays(i), QStringList{kLocal});
+        }
+        QCOMPARE(updated, (QSet<QString>{inO("o0"), inA(1), inA(19999)}));
         QTest::qWait(100);
-        QCOMPARE(r.spy.size(), 3);  // x isn't
-        QCOMPARE(asked(r.d, statesTarget(b)), 1);
+        QCOMPARE(r.spy.size(), 8);  // not o1, o2 or f0
+        QCOMPARE(asked(r.d, statesTarget(o)), 2);
+        QCOMPARE(asked(r.d, statesTarget(a)), 2);
+    }
+    void itemsDroppedFromTrackingWhileTheirFolderIsFetchedStillGetTheirEmblem() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        QVERIFY(learnRoot(r));
+        const QString a = in("A");
+        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("downloaded")}, {"f20004", state("downloaded")}}));
+        for (int i = 0; i < 20005; ++i) r.model.overlaysFor(a + QStringLiteral("/f%1").arg(i));  // f0..f4 drop out before the answer
+        QTRY_VERIFY(r.spy.size() >= 2);
+        QTest::qWait(50);
+        QHash<QString, QStringList> got;
+        for (qsizetype i = 0; i < r.spy.size(); ++i)
+            if (!r.emittedOverlays(i).isEmpty()) got.insert(r.emittedPath(i), r.emittedOverlays(i));
+        QCOMPARE(got.size(), 2);
+        QCOMPARE(got.value(a + QStringLiteral("/f0")), QStringList{kLocal});
+        QCOMPARE(got.value(a + QStringLiteral("/f20004")), QStringList{kLocal});
+        QCOMPARE(asked(r.d, statesTarget(a)), 1);
     }
     void atMostEightStatesRequestsAreOutAtOnce() {
         Rig r(patient());

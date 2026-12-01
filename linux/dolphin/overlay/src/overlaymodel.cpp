@@ -7,31 +7,28 @@
 #include <QDir>
 #include <QJsonObject>
 #include <QPointer>
-#include <QSet>
 
 namespace {
 
-// Whether path is top or inside it
-bool within(const QString &path, const QString &top) {
-    if (path == top) return true;
-    return top.endsWith(QLatin1Char('/')) ? path.startsWith(top) : path.startsWith(top + QLatin1Char('/'));
-}
+// top with a trailing '/', for prefix tests
+QString prefixOf(const QString &top) { return top.endsWith(QLatin1Char('/')) ? top : top + QLatin1Char('/'); }
+
+// Whether path is top or inside it (prefix is prefixOf(top))
+bool within(const QString &path, const QString &top, const QString &prefix) { return path == top || path.startsWith(prefix); }
 
 QString parentOf(const QString &cleanPath) {
     const qsizetype slash = cleanPath.lastIndexOf(QLatin1Char('/'));
     return slash <= 0 ? QStringLiteral("/") : cleanPath.left(slash);
 }
 
-QString pathOf(const QString &folder, const QString &name) {
-    return folder.endsWith(QLatin1Char('/')) ? folder + name : folder + QLatin1Char('/') + name;
-}
+QString pathOf(const QString &folder, const QString &name) { return prefixOf(folder) + name; }
 
 QStringList listOf(const QString &emblem) { return emblem.isEmpty() ? QStringList() : QStringList{emblem}; }
 
 template <typename Hash>
-void addWithin(QSet<QString> &out, const Hash &hash, const QString &top) {
+void addWithin(QSet<QString> &out, const Hash &hash, const QString &top, const QString &prefix) {
     for (auto it = hash.keyBegin(); it != hash.keyEnd(); ++it)
-        if (within(*it, top)) out.insert(*it);
+        if (within(*it, top, prefix)) out.insert(*it);
 }
 
 }  // namespace
@@ -44,7 +41,7 @@ OverlayModel::OverlayModel(DaemonClient *client, Timings timings, QObject *paren
     });
     connect(m_client, &DaemonClient::changed, this, &OverlayModel::onChanged);
     connect(m_client, &DaemonClient::reset, this, &OverlayModel::onReset);
-    connect(m_client, &DaemonClient::streamUp, this, [this](bool up) { m_streamUp = up; });
+    connect(m_client, &DaemonClient::streamUp, this, &OverlayModel::onStreamUp);
 }
 
 QStringList OverlayModel::overlaysFor(const QString &localPath) {
@@ -71,13 +68,11 @@ QStringList OverlayModel::overlaysFor(const QString &localPath) {
         emblem = entry->emblems.value(name);
         fresh = entry->fresh && (m_streamUp || !entry->fetchedAt.hasExpired(m_t.staleMs));
     }
-    const bool tracked = track(folder, name, emblem);
+    track(folder, name, emblem);
     if (!fresh) {
         fetch(folder);
-        if (!tracked) {
-            const auto pending = m_pending.find(folder);
-            if (pending != m_pending.end()) pending->waiting.insert(name, emblem);
-        }
+        const auto pending = m_pending.find(folder);
+        if (pending != m_pending.end()) pending->waiting.insert(name);
     }
     return listOf(emblem);
 }
@@ -113,6 +108,7 @@ void OverlayModel::onRoot(quint64 generation, const std::optional<QJsonDocument>
     qCDebug(overlayLog) << "The drive is at" << clean << (hidden ? "(not mounted)" : "");
     m_rootKnown = true;
     m_syncDir = clean;
+    m_drivePrefix = prefixOf(clean);
     m_hidden = hidden;
     m_cache.clear();
     refreshTracked();
@@ -124,16 +120,10 @@ void OverlayModel::refreshTracked() {
     QList<Emit> emits;
     QStringList toFetch;
     for (auto folder = m_tracked.begin(); folder != m_tracked.end();) {
-        const bool inDrive = within(folder.key(), m_syncDir);
-        if (!inDrive || m_hidden) {
-            for (auto item = folder->begin(); item != folder->end(); ++item) {
-                if (item->isEmpty()) continue;
-                emits << Emit{pathOf(folder.key(), item.key()), {}};
-                item->clear();
-            }
-        }
+        const bool inDrive = within(folder.key(), m_syncDir, m_drivePrefix);
+        if (!inDrive || m_hidden) takeAway(folder.key(), *folder, emits);
         if (!inDrive) {
-            m_trackedCount -= folder->size();
+            for (const Item &item : std::as_const(*folder)) m_ages.erase(item.age);
             folder = m_tracked.erase(folder);
             continue;
         }
@@ -146,26 +136,46 @@ void OverlayModel::refreshTracked() {
 
 // --- items ---
 
-// Follows the item (up to kTrackLimit) and records what Dolphin was given for it. False when it isn't followed.
-bool OverlayModel::track(const QString &folder, const QString &name, const QString &emblem) {
-    const auto items = m_tracked.find(folder);
-    if (items != m_tracked.end()) {
-        const auto item = items->find(name);
-        if (item != items->end()) {
-            *item = emblem;
-            return true;
+// Follows the item, as the most recently asked, and records what Dolphin was given for it
+void OverlayModel::track(const QString &folder, const QString &name, const QString &emblem) {
+    QHash<QString, Item> &items = m_tracked[folder];
+    const auto item = items.find(name);
+    if (item != items.end()) {
+        if (item->emblem != emblem) {
+            item->emblem = emblem;
+            item->dirty = true;
         }
+        m_ages.splice(m_ages.end(), m_ages, item->age);
+        return;
     }
-    if (m_trackedCount >= kTrackLimit) return false;
-    m_tracked[folder].insert(name, emblem);
-    ++m_trackedCount;
-    return true;
+    m_ages.emplace_back(folder, name);
+    items.insert(name, Item{emblem, false, std::prev(m_ages.end())});
+    if (m_ages.size() > static_cast<size_t>(kTrackLimit)) forgetOldest();
+}
+
+void OverlayModel::forgetOldest() {
+    const auto [folder, name] = m_ages.front();
+    m_ages.pop_front();
+    const auto items = m_tracked.find(folder);
+    if (items == m_tracked.end()) return;
+    items->remove(name);
+    if (items->isEmpty()) m_tracked.erase(items);
+}
+
+// The emits that leave no view of these items with an emblem
+void OverlayModel::takeAway(const QString &folder, QHash<QString, Item> &items, QList<Emit> &emits) {
+    for (auto item = items.begin(); item != items.end(); ++item) {
+        if (item->emblem.isEmpty() && !item->dirty) continue;
+        item->emblem.clear();
+        item->dirty = false;
+        emits << Emit{pathOf(folder, item.key()), {}};
+    }
 }
 
 // --- folder states ---
 
 void OverlayModel::fetch(const QString &folder) {
-    if (!rootVisible() || !within(folder, m_syncDir) || m_pending.contains(folder)) return;
+    if (!rootVisible() || !within(folder, m_syncDir, m_drivePrefix) || m_pending.contains(folder)) return;
     m_pending.insert(folder, Pending{});
     m_queue.push_back(folder);
     startQueued();
@@ -227,22 +237,22 @@ void OverlayModel::store(const QString &folder, const QHash<QString, QString> &e
     m_cache.erase(oldest);
 }
 
-// The emits for the folder's items whose emblem isn't what Dolphin was last given: the followed ones, and those that
-// waited for this answer without being followed
-void OverlayModel::apply(const QString &folder, const QHash<QString, QString> &emblems, const QHash<QString, QString> &waiting, QList<Emit> &emits) {
+// The emits for the folder's items whose emblem isn't what every view was last given, and for those that waited for
+// this answer but dropped out of tracking meanwhile (what they were given is no longer known)
+void OverlayModel::apply(const QString &folder, const QHash<QString, QString> &emblems, const QSet<QString> &waiting, QList<Emit> &emits) {
     const auto items = m_tracked.find(folder);
     if (items != m_tracked.end()) {
         for (auto item = items->begin(); item != items->end(); ++item) {
             const QString emblem = emblems.value(item.key());
-            if (emblem == *item) continue;
-            *item = emblem;
+            if (emblem == item->emblem && !item->dirty) continue;
+            item->emblem = emblem;
+            item->dirty = false;
             emits << Emit{pathOf(folder, item.key()), listOf(emblem)};
         }
     }
-    for (auto item = waiting.cbegin(); item != waiting.cend(); ++item) {
-        if (items != m_tracked.end() && items->contains(item.key())) continue;  // emitted above
-        const QString emblem = emblems.value(item.key());
-        if (emblem != *item) emits << Emit{pathOf(folder, item.key()), listOf(emblem)};
+    for (const QString &name : waiting) {
+        if (items != m_tracked.end() && items->contains(name)) continue;  // handled above
+        emits << Emit{pathOf(folder, name), listOf(emblems.value(name))};
     }
 }
 
@@ -258,10 +268,11 @@ void OverlayModel::onChanged(const QStringList &paths, const QStringList &subtre
     for (const QString &top : subtrees) {
         if (!QDir::isAbsolutePath(top)) continue;
         const QString clean = QDir::cleanPath(top);
+        const QString prefix = prefixOf(clean);
         folders << parentOf(clean);
-        addWithin(folders, m_cache, clean);
-        addWithin(folders, m_tracked, clean);
-        addWithin(folders, m_pending, clean);
+        addWithin(folders, m_cache, clean, prefix);
+        addWithin(folders, m_tracked, clean, prefix);
+        addWithin(folders, m_pending, clean, prefix);
     }
     for (const QString &folder : std::as_const(folders)) {
         m_cache.remove(folder);
@@ -277,9 +288,21 @@ void OverlayModel::onReset() {
     m_rootKnown = false;
     m_hidden = false;
     m_syncDir.clear();
+    m_drivePrefix.clear();
     m_rootRetry.stop();
     m_cache.clear();
     for (const QString &folder : m_queue) m_pending.remove(folder);
     m_queue.clear();
     if (!m_tracked.isEmpty()) askRoot();  // then the items are fetched again
+}
+
+// A stream that was up and is lost means the daemon is down (or can't be heard): items show no emblem, later asks fetch
+// again (and give nothing while it is away), and the hello of the next stream brings the emblems back
+void OverlayModel::onStreamUp(bool up) {
+    m_streamUp = up;
+    if (up) return;
+    m_cache.clear();
+    QList<Emit> emits;
+    for (auto folder = m_tracked.begin(); folder != m_tracked.end(); ++folder) takeAway(folder.key(), *folder, emits);
+    for (const Emit &e : std::as_const(emits)) Q_EMIT overlaysChanged(e.path, e.overlays);
 }
