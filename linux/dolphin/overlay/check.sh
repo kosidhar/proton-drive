@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 docker build -q -t protondrive-dolphin-plugin \
   -f "$ROOT/packaging/linux/build-env/dolphin-plugin.Dockerfile" "$ROOT/packaging/linux/build-env"
 
-docker run --rm --user "$(id -u):$(id -g)" -v "$ROOT:/src:ro" -e HOME=/tmp protondrive-dolphin-plugin \
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$ROOT:/src:ro" -e HOME=/tmp protondrive-dolphin-plugin \
   bash -euo pipefail -c '
     cmake -S /src/linux/dolphin/overlay -B /tmp/build -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
     cmake --build /tmp/build -j

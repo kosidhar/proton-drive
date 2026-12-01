@@ -5,6 +5,7 @@ Run: python3 linux/nemo/test_proton_drive_nemo.py
 """
 import importlib.util
 import inspect
+import json
 import os
 import shutil
 import sys
@@ -166,6 +167,16 @@ class ClientMatchesTrayTest(unittest.TestCase):
             "control_request",
         ):
             self.assertEqual(inspect.getsource(getattr(ext, name)), inspect.getsource(getattr(tray, name)), name)
+
+
+class SharedEmblemRulesTest(unittest.TestCase):
+    def test_emblem_for_matches_the_shared_fixture(self):
+        """linux/emblem-rules.json is also run by the Dolphin plugin's tests, so the two rules can't drift."""
+        with open(os.path.join(HERE, "..", "emblem-rules.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertGreater(len(cases), 20)
+        for case in cases:
+            self.assertEqual(ext.emblem_for(case["state"]), case["emblem"], case["state"])
 
 
 class NemoEmblemTest(unittest.TestCase):

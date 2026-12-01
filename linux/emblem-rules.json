@@ -1,0 +1,165 @@
+[
+  {
+    "state": {
+      "availability": "pinned",
+      "transfer": null
+    },
+    "emblem": "emblem-protondrive-pinned"
+  },
+  {
+    "state": {
+      "availability": "pinned"
+    },
+    "emblem": "emblem-protondrive-pinned"
+  },
+  {
+    "state": {
+      "availability": "downloaded",
+      "transfer": null
+    },
+    "emblem": "emblem-protondrive-local"
+  },
+  {
+    "state": {
+      "availability": "downloaded"
+    },
+    "emblem": "emblem-protondrive-local"
+  },
+  {
+    "state": {
+      "availability": "partial",
+      "transfer": null
+    },
+    "emblem": "emblem-protondrive-partial"
+  },
+  {
+    "state": {
+      "availability": "partial"
+    },
+    "emblem": "emblem-protondrive-partial"
+  },
+  {
+    "state": {
+      "availability": "online-only",
+      "transfer": null
+    },
+    "emblem": "emblem-protondrive-cloud"
+  },
+  {
+    "state": {
+      "availability": "online-only"
+    },
+    "emblem": "emblem-protondrive-cloud"
+  },
+  {
+    "state": {
+      "availability": "pinned",
+      "transfer": "conflict"
+    },
+    "emblem": "emblem-important"
+  },
+  {
+    "state": {
+      "availability": "online-only",
+      "transfer": "error"
+    },
+    "emblem": "emblem-important"
+  },
+  {
+    "state": {
+      "availability": "downloaded",
+      "transfer": "syncing"
+    },
+    "emblem": "emblem-synchronizing"
+  },
+  {
+    "state": {
+      "availability": "pinned",
+      "transfer": "error"
+    },
+    "emblem": "emblem-important"
+  },
+  {
+    "state": {
+      "availability": "partial",
+      "transfer": "conflict"
+    },
+    "emblem": "emblem-important"
+  },
+  {
+    "state": {
+      "availability": "online-only",
+      "transfer": "syncing"
+    },
+    "emblem": "emblem-synchronizing"
+  },
+  {
+    "state": {
+      "availability": null,
+      "transfer": "conflict"
+    },
+    "emblem": "emblem-important"
+  },
+  {
+    "state": {
+      "availability": null,
+      "transfer": "error"
+    },
+    "emblem": "emblem-important"
+  },
+  {
+    "state": {
+      "availability": null,
+      "transfer": "syncing"
+    },
+    "emblem": "emblem-synchronizing"
+  },
+  {
+    "state": {
+      "availability": null,
+      "transfer": null
+    },
+    "emblem": null
+  },
+  {
+    "state": {},
+    "emblem": null
+  },
+  {
+    "state": {
+      "availability": "something-new",
+      "transfer": null
+    },
+    "emblem": null
+  },
+  {
+    "state": {
+      "availability": "downloaded",
+      "transfer": "something-new"
+    },
+    "emblem": "emblem-protondrive-local"
+  },
+  {
+    "state": {
+      "availability": "pinned",
+      "transfer": "idle"
+    },
+    "emblem": "emblem-protondrive-pinned"
+  },
+  {
+    "state": null,
+    "emblem": null
+  },
+  {
+    "state": "x",
+    "emblem": null
+  },
+  {
+    "state": 3,
+    "emblem": null
+  },
+  {
+    "state": [],
+    "emblem": null
+  }
+]
