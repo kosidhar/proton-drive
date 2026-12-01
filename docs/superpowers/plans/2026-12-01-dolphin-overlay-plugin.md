@@ -340,7 +340,7 @@ A thin `MODULE` target wraps it as the `KOverlayIconPlugin` Dolphin loads. Every
     repo's emblem SVGs into the container's hicolor.
   - Install the `.so` into the container's Qt 6 plugin folder (`qtpaths6 --query QT_INSTALL_PLUGINS`), under
     `kf6/overlayicon/`.
-  - Make the made-up files under `/tmp/home/ProtonDrive`, start the fake daemon, and run Dolphin on that folder in
+  - Make the made-up files under `/home/u/ProtonDrive`, start the fake daemon, and run Dolphin on that folder in
     icon view under `xvfb-run`.
   - After 5 s, `import -window root` to an output PNG, whose path is given as `$1`.
   - Exit non-zero if Dolphin logs that it couldn't load the plugin.
