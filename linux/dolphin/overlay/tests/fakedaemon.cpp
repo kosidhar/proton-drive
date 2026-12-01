@@ -29,6 +29,13 @@ void FakeDaemon::setReply(const QByteArray &target, const QByteArray &body, int 
 }
 void FakeDaemon::setNoAnswer(const QByteArray &target) { m_replies[target] = {{}, true}; }
 void FakeDaemon::setRawReply(const QByteArray &target, const QByteArray &wire) { m_replies[target] = {wire, false}; }
+void FakeDaemon::hold(const QByteArray &target) { m_held[target]; }  // added, keeping any requests already waiting
+
+void FakeDaemon::release(const QByteArray &target) {
+    const QList<QPointer<QLocalSocket>> waiting = m_held.take(target);
+    for (const QPointer<QLocalSocket> &s : waiting)
+        if (s) answer(s, target);
+}
 
 void FakeDaemon::onConnection() {
     while (QLocalSocket *s = m_server.nextPendingConnection()) {
@@ -58,6 +65,15 @@ void FakeDaemon::onData(QLocalSocket *s) {
         return;
     }
     if (target == "/fm/events") m_streamTimes << m_clock.elapsed();
+    const auto held = m_held.find(target);
+    if (held != m_held.end()) {
+        held->append(QPointer<QLocalSocket>(s));
+        return;
+    }
+    answer(s, target);
+}
+
+void FakeDaemon::answer(QLocalSocket *s, const QByteArray &target) {
     const Reply r = m_replies.value(target, Reply{"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", false});
     if (r.silent) return;
     s->write(r.wire);

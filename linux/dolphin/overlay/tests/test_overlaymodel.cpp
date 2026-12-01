@@ -1,0 +1,462 @@
+// The overlay model against a fake daemon: the root, the folder states cache, live updates and the limits.
+#include "daemonclient.h"
+#include "fakedaemon.h"
+#include "overlaymodel.h"
+
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSignalSpy>
+#include <QTest>
+#include <QUrl>
+#include <unistd.h>
+
+namespace {
+const QString kDrive = QStringLiteral("/home/u/ProtonDrive");
+const QString kLocal = QStringLiteral("emblem-protondrive-local");
+const QString kCloud = QStringLiteral("emblem-protondrive-cloud");
+const QString kSyncing = QStringLiteral("emblem-synchronizing");
+
+Timings quick() {
+    Timings t;
+    t.connectMs = 200;
+    t.readMs = 300;
+    t.eventsIdleMs = 10000;  // the fake sends no pings
+    t.rootRetryMs = 400;
+    t.staleMs = 300;
+    t.backoffMs = {50, 100};
+    return t;
+}
+
+// For tests that hold a request: it must not time out meanwhile
+Timings patient() {
+    Timings t = quick();
+    t.readMs = 3000;
+    return t;
+}
+
+QString in(const QString &rel) { return kDrive + QLatin1Char('/') + rel; }
+
+QByteArray statesTarget(const QString &folder) { return "/fm/states?path=" + QUrl::toPercentEncoding(folder, "/"); }
+
+QByteArray rootJson(const QString &syncDir = kDrive, const char *mode = "plain", bool mounted = true) {
+    return QJsonDocument(QJsonObject{{"syncDir", syncDir}, {"mode", QString::fromLatin1(mode)}, {"mounted", mounted}}).toJson(QJsonDocument::Compact);
+}
+
+QJsonValue state(const char *availability, const char *transfer = nullptr) {
+    return QJsonObject{{"availability", QString::fromLatin1(availability)},
+                       {"transfer", transfer ? QJsonValue(QString::fromLatin1(transfer)) : QJsonValue(QJsonValue::Null)}};
+}
+
+QByteArray statesJson(const QString &folder, const QJsonObject &children) {
+    return QJsonDocument(QJsonObject{{"path", folder}, {"self", QJsonValue::Null}, {"children", children}}).toJson(QJsonDocument::Compact);
+}
+
+// How many times target was asked for
+int asked(const FakeDaemon &d, const QByteArray &target) {
+    int n = 0;
+    for (const QByteArray &r : d.requests())
+        if (r.startsWith("GET " + target + " HTTP/1.1\r\n")) ++n;
+    return n;
+}
+
+int statesAsked(const FakeDaemon &d) {
+    int n = 0;
+    for (const QByteArray &r : d.requests())
+        if (r.startsWith("GET /fm/states?")) ++n;
+    return n;
+}
+
+struct Rig {
+    explicit Rig(const Timings &t = quick()) : client(d.socketPath(), getuid(), t), model(&client, t), spy(&model, &OverlayModel::overlaysChanged) {}
+
+    QString emittedPath(qsizetype i) const { return spy.at(i).at(0).toString(); }
+    QStringList emittedOverlays(qsizetype i) const { return spy.at(i).at(1).toStringList(); }
+
+    FakeDaemon d;
+    DaemonClient client;
+    OverlayModel model;
+    QSignalSpy spy;
+};
+
+// The event stream up, with its hello (which resets the model) handled
+bool streamUp(Rig &r) {
+    QSignalSpy resets(&r.client, &DaemonClient::reset);
+    r.client.startEvents();
+    if (!QTest::qWaitFor([&] { return r.d.openStreams() == 1; }, 2000)) return false;
+    r.d.pushEvent(R"({"type":"hello","syncDir":"/home/u/ProtonDrive","mode":"plain"})");
+    return resets.wait(2000);
+}
+
+// The model knows the root: an item asked in a folder of its own has had its states asked for
+bool learnRoot(Rig &r) {
+    const QString folder = in(QStringLiteral("learn"));
+    r.d.setReply(statesTarget(folder), statesJson(folder, {}));
+    r.model.overlaysFor(folder + QStringLiteral("/x"));
+    return QTest::qWaitFor([&] { return asked(r.d, statesTarget(folder)) == 1; }, 2000);
+}
+}  // namespace
+
+class TestOverlayModel : public QObject {
+    Q_OBJECT
+
+private Q_SLOTS:
+    void init() { QTest::failOnWarning(QRegularExpression(QStringLiteral(".*"))); }
+
+    // --- the root ---
+    void beforeTheRootIsKnownNothingShowsAndTheRootIsAskedOnce() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        for (const char *name : {"a", "b", "c"}) QVERIFY(r.model.overlaysFor(in(QString::fromLatin1(name))).isEmpty());
+        QTRY_COMPARE(asked(r.d, statesTarget(kDrive)), 1);  // the items asked before the root came are followed up
+        QCOMPARE(asked(r.d, "/fm/root"), 1);
+        QTRY_COMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedPath(0), in("a"));
+        r.model.overlaysFor(in("d"));
+        QCOMPARE(asked(r.d, "/fm/root"), 1);
+    }
+    void aRootFailureIsRetriedAfterRootRetryMs() {
+        Rig r;  // no /fm/root reply yet: the fake answers 404
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(asked(r.d, "/fm/root"), 1);
+        QElapsedTimer t;
+        t.start();
+        QTest::qWait(200);
+        r.model.overlaysFor(in("a"));  // asking again doesn't ask sooner
+        QCOMPARE(asked(r.d, "/fm/root"), 1);
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        QTRY_COMPARE_WITH_TIMEOUT(asked(r.d, "/fm/root"), 2, 2000);
+        QVERIFY2(t.elapsed() >= 330, qPrintable(QString::number(t.elapsed())));
+        QTRY_COMPARE(r.spy.size(), 1);  // and the item asked meanwhile gets its emblem
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+    }
+    void anUnmountedVirtualDriveShowsNothingAndAsksForNoStates() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", false));
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(asked(r.d, "/fm/root"), 1);
+        QTest::qWait(100);
+        for (const QString &p : {in("a"), in("sub/b"), in("x/y/z")}) QVERIFY(r.model.overlaysFor(p).isEmpty());
+        QTest::qWait(100);
+        QCOMPARE(statesAsked(r.d), 0);
+        QCOMPARE(r.spy.size(), 0);
+        // Mounted later (the daemon sends no event for it): the root is checked again, and the items show
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", true));
+        QTRY_COMPARE_WITH_TIMEOUT(r.spy.size(), 1, 2000);
+        QCOMPARE(r.emittedPath(0), in("a"));
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+    }
+
+    // --- which paths ---
+    void pathsOutsideTheDriveOrTheDriveItselfShowNothing() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        QVERIFY(learnRoot(r));
+        const QStringList paths = {QStringLiteral("/home/u/Other/a"), kDrive, kDrive + QLatin1Char('/'), QStringLiteral("/home/u/ProtonDriveX/a"),
+                                   QStringLiteral("/home/u"), QStringLiteral("/"), QStringLiteral("ProtonDrive/a"), QString(), in("../Other/a")};
+        for (const QString &p : paths) QVERIFY2(r.model.overlaysFor(p).isEmpty(), qPrintable(p));
+        QTest::qWait(100);
+        QCOMPARE(statesAsked(r.d), 1);  // only learnRoot's
+    }
+
+    // --- states ---
+    void theFirstAskShowsNothingThenTheAnswerIsEmittedAndCached() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        QVERIFY(r.model.overlaysFor(in("a")).isEmpty());
+        QTRY_COMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedPath(0), in("a"));
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+        QCOMPARE(r.model.overlaysFor(in("a")), QStringList{kLocal});
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 1);
+        QCOMPARE(r.spy.size(), 1);
+    }
+    void fiveThousandItemsInOneFolderMakeOneRequest() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        QVERIFY(learnRoot(r));
+        QJsonObject children;
+        for (int i = 0; i < 5000; ++i) children.insert(QStringLiteral("f%1").arg(i), state(i % 2 ? "downloaded" : "online-only"));
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, children));
+        for (int i = 0; i < 5000; ++i) QVERIFY(r.model.overlaysFor(in(QStringLiteral("f%1").arg(i))).isEmpty());
+        QTRY_COMPARE(r.spy.size(), 5000);
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 1);
+        QHash<QString, QStringList> got;
+        for (qsizetype i = 0; i < r.spy.size(); ++i) got.insert(r.emittedPath(i), r.emittedOverlays(i));
+        QCOMPARE(got.size(), 5000);
+        for (int i = 0; i < 5000; ++i) QCOMPARE(got.value(in(QStringLiteral("f%1").arg(i))), QStringList{i % 2 ? kLocal : kCloud});
+    }
+    void aNullOrMissingChildShowsNothingAndEmitsNothing() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"n", QJsonValue::Null}, {"odd", 42}}));
+        for (const char *name : {"a", "n", "odd", "missing"}) r.model.overlaysFor(in(QString::fromLatin1(name)));
+        QTRY_COMPARE(r.spy.size(), 1);
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedPath(0), in("a"));
+        for (const char *name : {"n", "odd", "missing"}) QVERIFY(r.model.overlaysFor(in(QString::fromLatin1(name))).isEmpty());
+    }
+    void aFailedStatesRequestShowsNothing() {
+        Rig r;  // without a stream, so that the cached folder goes stale
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"b", QJsonValue::Null}}));
+        r.model.overlaysFor(in("a"));
+        r.model.overlaysFor(in("b"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        QTest::qWait(350);
+        r.d.setReply(statesTarget(kDrive), R"({"error":"busy"})", 503);
+        QCOMPARE(r.model.overlaysFor(in("a")), QStringList{kLocal});  // stale, while it is asked again
+        QTRY_COMPARE(r.spy.size(), 2);  // the daemon couldn't say: no emblem rather than an old one
+        QCOMPARE(r.emittedPath(1), in("a"));
+        QCOMPARE(r.emittedOverlays(1), QStringList());
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 2);  // b had none to take away
+    }
+
+    // --- live updates ---
+    void aChangedPathRefetchesItsFolderAndEmitsOnlyWhatChanged() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"b", state("online-only")}, {"c", QJsonValue::Null}}));
+        QVERIFY(streamUp(r));
+        for (const char *name : {"a", "b", "c"}) r.model.overlaysFor(in(QString::fromLatin1(name)));
+        QTRY_COMPARE(r.spy.size(), 2);
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"b", state("online-only", "syncing")}, {"c", QJsonValue::Null}}));
+        r.d.pushEvent(R"({"type":"changed","paths":["/home/u/ProtonDrive","/home/u/ProtonDrive/b"],"subtrees":[]})");
+        QTRY_COMPARE(asked(r.d, statesTarget(kDrive)), 2);
+        QTRY_COMPARE(r.spy.size(), 3);
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 3);
+        QCOMPARE(r.emittedPath(2), in("b"));
+        QCOMPARE(r.emittedOverlays(2), QStringList{kSyncing});
+        QCOMPARE(r.model.overlaysFor(in("b")), QStringList{kSyncing});
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 2);
+    }
+    void aChangedSubtreeDropsEveryCachedFolderUnderIt() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        const QString s = in("s"), t = in("s/t"), o = in("o");
+        for (const QString &f : {s, t, o}) r.d.setReply(statesTarget(f), statesJson(f, {{"x", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        for (const QString &f : {s, t, o}) r.model.overlaysFor(f + QStringLiteral("/x"));
+        QTRY_COMPARE(r.spy.size(), 3);
+        for (const QString &f : {s, t, o}) r.d.setReply(statesTarget(f), statesJson(f, {{"x", state("downloaded", "syncing")}}));
+        r.d.pushEvent(R"({"type":"changed","paths":[],"subtrees":["/home/u/ProtonDrive/s"]})");
+        QTRY_COMPARE(r.spy.size(), 5);
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 5);
+        QCOMPARE(asked(r.d, statesTarget(s)), 2);
+        QCOMPARE(asked(r.d, statesTarget(t)), 2);
+        QCOMPARE(asked(r.d, statesTarget(o)), 1);
+        QCOMPARE(r.model.overlaysFor(t + QStringLiteral("/x")), QStringList{kSyncing});
+        QCOMPARE(r.model.overlaysFor(o + QStringLiteral("/x")), QStringList{kLocal});  // outside the subtree: kept
+    }
+    void aResetForgetsTheRootAndTheCacheThenRefreshesTrackedItems() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"b", state("online-only")}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        r.model.overlaysFor(in("b"));
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(asked(r.d, "/fm/root"), 1);
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"b", state("downloaded")}}));
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"plain"})");
+        QTRY_COMPARE(r.spy.size(), 3);
+        QCOMPARE(asked(r.d, "/fm/root"), 2);
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 2);
+        QCOMPARE(r.emittedPath(2), in("b"));
+        QCOMPARE(r.emittedOverlays(2), QStringList{kLocal});
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 3);
+    }
+    void aResetToAnotherSyncFolderTakesTheOldItemsEmblemsAway() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}, {"b", QJsonValue::Null}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        r.model.overlaysFor(in("b"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        r.d.setReply("/fm/root", rootJson(QStringLiteral("/home/u/Elsewhere")));
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/Elsewhere","mode":"plain"})");
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedPath(1), in("a"));
+        QCOMPARE(r.emittedOverlays(1), QStringList());
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 2);
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 1);
+        QVERIFY(r.model.overlaysFor(in("a")).isEmpty());
+    }
+    void aReconnectsHelloRefreshesTrackedItems() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("online-only")}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        // The daemon restarts: the stream drops, comes back, and says hello
+        r.d.dropStreams();
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("pinned")}}));
+        QTRY_COMPARE(r.d.streamConnectTimes().size(), 2);
+        QTRY_COMPARE(r.d.openStreams(), 1);
+        r.d.pushEvent(R"({"type":"hello","syncDir":"/home/u/ProtonDrive","mode":"plain"})");
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedOverlays(1), QStringList{QStringLiteral("emblem-protondrive-pinned")});
+        QCOMPARE(asked(r.d, "/fm/root"), 2);
+    }
+    void aChangeWhileTheFolderIsBeingFetchedIsFetchedAgain() {
+        Rig r(patient());
+        r.d.setReply("/fm/root", rootJson());
+        const QByteArray target = statesTarget(kDrive);
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("online-only")}}));
+        QVERIFY(streamUp(r));
+        r.d.hold(target);
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(asked(r.d, target), 1);
+        QSignalSpy changes(&r.client, &DaemonClient::changed);
+        r.d.pushEvent(R"({"type":"changed","paths":["/home/u/ProtonDrive/a"],"subtrees":[]})");
+        QTRY_COMPARE(changes.size(), 1);
+        r.d.release(target);  // the answer made before the change
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("downloaded")}}));
+        QTRY_COMPARE(asked(r.d, target), 2);
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedOverlays(0), QStringList{kCloud});  // shown meanwhile
+        QCOMPARE(r.emittedOverlays(1), QStringList{kLocal});
+        QCOMPARE(r.model.overlaysFor(in("a")), QStringList{kLocal});
+        QTest::qWait(50);
+        QCOMPARE(asked(r.d, target), 2);
+    }
+    void aResetWhileAFolderIsBeingFetchedIgnoresItsAnswer() {
+        Rig r(patient());
+        r.d.setReply("/fm/root", rootJson());
+        const QByteArray target = statesTarget(kDrive);
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("online-only")}}));
+        QVERIFY(streamUp(r));
+        r.d.hold(target);
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(asked(r.d, target), 1);
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"plain"})");
+        QTRY_COMPARE(asked(r.d, "/fm/root"), 2);
+        QTest::qWait(50);
+        QCOMPARE(asked(r.d, target), 1);  // still one out for the folder
+        r.d.release(target);  // the answer made before the reset
+        r.d.setReply(target, statesJson(kDrive, {{"a", state("downloaded")}}));
+        QTRY_COMPARE(asked(r.d, target), 2);
+        QTRY_COMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 1);
+    }
+    void withoutAStreamAFolderIsFetchedAgainAfterStaleMs() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("online-only")}}));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        QCOMPARE(r.model.overlaysFor(in("a")), QStringList{kCloud});
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 1);
+        QTest::qWait(350);
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("downloaded")}}));
+        QCOMPARE(r.model.overlaysFor(in("a")), QStringList{kCloud});  // the stale emblem meanwhile
+        QTRY_COMPARE(asked(r.d, statesTarget(kDrive)), 2);
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedOverlays(1), QStringList{kLocal});
+    }
+    void withAStreamACachedFolderStaysFresh() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDrive), statesJson(kDrive, {{"a", state("online-only")}}));
+        QVERIFY(streamUp(r));
+        r.model.overlaysFor(in("a"));
+        QTRY_COMPARE(r.spy.size(), 1);
+        QTest::qWait(350);
+        QCOMPARE(r.model.overlaysFor(in("a")), QStringList{kCloud});
+        QTest::qWait(50);
+        QCOMPARE(asked(r.d, statesTarget(kDrive)), 1);
+    }
+
+    // --- limits ---
+    void theCacheKeepsAtMost256FoldersLeastRecentlyUsedFirstOut() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        auto folder = [](int i) { return in(QStringLiteral("d%1").arg(i)); };
+        for (int i = 0; i <= 256; ++i) r.d.setReply(statesTarget(folder(i)), statesJson(folder(i), {{"x", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        for (int i = 0; i < 256; ++i) r.model.overlaysFor(folder(i) + QStringLiteral("/x"));
+        QTRY_COMPARE(r.spy.size(), 256);
+        for (int i = 1; i < 256; ++i) QCOMPARE(r.model.overlaysFor(folder(i) + QStringLiteral("/x")), QStringList{kLocal});
+        QCOMPARE(r.model.overlaysFor(folder(0) + QStringLiteral("/x")), QStringList{kLocal});  // d0 used last: d1 is the oldest
+        r.model.overlaysFor(folder(256) + QStringLiteral("/x"));
+        QTRY_COMPARE(r.spy.size(), 257);
+        QCOMPARE(r.model.overlaysFor(folder(0) + QStringLiteral("/x")), QStringList{kLocal});
+        QCOMPARE(r.model.overlaysFor(folder(2) + QStringLiteral("/x")), QStringList{kLocal});
+        QVERIFY(r.model.overlaysFor(folder(1) + QStringLiteral("/x")).isEmpty());  // out
+        QTRY_COMPARE(asked(r.d, statesTarget(folder(1))), 2);
+        QCOMPARE(asked(r.d, statesTarget(folder(0))), 1);
+        QCOMPARE(asked(r.d, statesTarget(folder(2))), 1);
+    }
+    void trackingStopsAt20000ItemsAndLaterAsksStillAnswer() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        const QString a = in("A"), b = in("B");
+        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("online-only")}}));
+        r.d.setReply(statesTarget(b), statesJson(b, {{"x", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        for (int i = 0; i < 20000; ++i) r.model.overlaysFor(a + QStringLiteral("/f%1").arg(i));
+        QTRY_COMPARE(r.spy.size(), 1);
+        QVERIFY(r.model.overlaysFor(b + QStringLiteral("/x")).isEmpty());  // past the limit: still answered when it comes
+        QTRY_COMPARE(r.spy.size(), 2);
+        QCOMPARE(r.emittedPath(1), b + QStringLiteral("/x"));
+        QCOMPARE(r.model.overlaysFor(b + QStringLiteral("/x")), QStringList{kLocal});  // and from the cache
+        QCOMPARE(asked(r.d, statesTarget(b)), 1);
+        r.d.setReply(statesTarget(a), statesJson(a, {{"f0", state("downloaded")}}));
+        r.d.setReply(statesTarget(b), statesJson(b, {{"x", state("online-only")}}));
+        r.d.pushEvent(R"({"type":"changed","paths":["/home/u/ProtonDrive/A/f0","/home/u/ProtonDrive/B/x"],"subtrees":[]})");
+        QTRY_COMPARE(r.spy.size(), 3);  // f0 is followed
+        QCOMPARE(r.emittedPath(2), a + QStringLiteral("/f0"));
+        QTest::qWait(100);
+        QCOMPARE(r.spy.size(), 3);  // x isn't
+        QCOMPARE(asked(r.d, statesTarget(b)), 1);
+    }
+    void atMostEightStatesRequestsAreOutAtOnce() {
+        Rig r(patient());
+        r.d.setReply("/fm/root", rootJson());
+        auto folder = [](int i) { return in(QStringLiteral("d%1").arg(i)); };
+        for (int i = 0; i < 20; ++i) {
+            r.d.setReply(statesTarget(folder(i)), statesJson(folder(i), {{"x", state("downloaded")}}));
+            r.d.hold(statesTarget(folder(i)));
+        }
+        for (int i = 0; i < 20; ++i) r.model.overlaysFor(folder(i) + QStringLiteral("/x"));
+        QTRY_COMPARE(statesAsked(r.d), 8);
+        QTest::qWait(100);
+        QCOMPARE(statesAsked(r.d), 8);
+        for (int i = 0; i < 20; ++i) r.d.release(statesTarget(folder(i)));
+        QTRY_COMPARE(r.spy.size(), 20);
+        QCOMPARE(statesAsked(r.d), 20);
+    }
+
+    // --- names ---
+    void namesWithSpacesSymbolsAndAccentsGetTheirEmblem() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        const QString folder = in(QStringLiteral("My #1"));
+        const QString name = QStringLiteral("a b%#?&+é.txt");
+        const QByteArray target = "/fm/states?path=/home/u/ProtonDrive/My%20%231";
+        r.d.setReply(target, statesJson(folder, {{name, state("downloaded")}}));
+        QVERIFY(r.model.overlaysFor(folder + QLatin1Char('/') + name).isEmpty());
+        QTRY_COMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedPath(0), folder + QLatin1Char('/') + name);
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+        QCOMPARE(asked(r.d, target), 1);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestOverlayModel)
+#include "test_overlaymodel.moc"

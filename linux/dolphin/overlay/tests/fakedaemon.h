@@ -24,6 +24,8 @@ public:
     void setReply(const QByteArray &target, const QByteArray &body, int status = 200);
     void setNoAnswer(const QByteArray &target);  // accept and read the request, never reply
     void setRawReply(const QByteArray &target, const QByteArray &wire);
+    void hold(const QByteArray &target);     // requests for target wait, unanswered, for release()
+    void release(const QByteArray &target);  // answers them with target's reply as it is now, and stops holding it
 
     QList<QByteArray> requests() const { return m_requests; }  // the raw bytes of each request, in order
     int connections() const { return m_connections; }
@@ -36,6 +38,7 @@ public:
 private:
     void onConnection();
     void onData(QLocalSocket *s);
+    void answer(QLocalSocket *s, const QByteArray &target);
 
     QTemporaryDir m_dir;
     QLocalServer m_server;
@@ -45,6 +48,7 @@ private:
         bool silent = false;
     };
     QHash<QByteArray, Reply> m_replies;
+    QHash<QByteArray, QList<QPointer<QLocalSocket>>> m_held;  // held targets, with the requests waiting on each
     QHash<QLocalSocket *, QByteArray> m_buffers;
     QList<QPointer<QLocalSocket>> m_streams;
     QList<QByteArray> m_requests;

@@ -1,6 +1,5 @@
 {
     "KPlugin": {
-        "Id": "protondrive_overlay",
         "Name": "Proton Drive",
         "Description": "Sync status icons for Proton Drive files"
     }
