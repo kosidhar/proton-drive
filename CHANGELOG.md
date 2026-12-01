@@ -12,6 +12,7 @@ pre-release.
 - Symbolic links inside the sync folder are no longer followed: they are skipped rather than uploaded, downloads never write through a linked folder, and skipped links are noted in the log and Activity (#540).
 - **Show in Files** in Activity and Shared now refuses symbolic links that lead outside the sync folder, as well as broken or looping links (#556).
 - Items skipped because their Proton Drive name can't exist on Linux are now summarised per pass instead of writing one activity log entry per item (#542).
+- The app's `tokio` dependency is updated to 1.54.1, which fixes a race condition in `tokio::time::Interval` (#610).
 
 ### Added
 
