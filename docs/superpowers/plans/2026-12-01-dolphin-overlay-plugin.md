@@ -106,9 +106,9 @@ A thin `MODULE` target wraps it as the `KOverlayIconPlugin` Dolphin loads. Every
 - [ ] **Step 2: Write the failing test `test_plugin_loads.cpp`**
   - Load the built module by its path (a compile definition `PLUGIN_PATH` set from `$<TARGET_FILE:protondrive_overlay>`).
   - Assert `KPluginMetaData(PLUGIN_PATH).isValid()`.
-  - Assert its `pluginId()` is `"protondrive_overlay"`.
-  - Assert `KPluginFactory::instantiatePlugin<KOverlayIconPlugin>(md).plugin != nullptr`. This is how Dolphin loads
-    overlay plugins.
+  - Assert `qobject_cast<KOverlayIconPlugin *>(QPluginLoader(PLUGIN_PATH).instance())` isn't null. This is how
+    Dolphin loads overlay plugins (amended in Task 5: the original `KPluginFactory::instantiatePlugin` check passed for a
+    factory that Dolphin would reject).
   - Assert `getOverlays(QUrl("https://example.com/x"))` is empty.
 - [ ] **Step 3: Run `linux/dolphin/overlay/check.sh`.** Expected: it fails, because the plugin target doesn't exist
   yet.
@@ -117,7 +117,7 @@ A thin `MODULE` target wraps it as the `KOverlayIconPlugin` Dolphin loads. Every
   - Find packages: `Qt6 6.8 Core Network Test`, `KF6KIO 6.13`, `KF6CoreAddons 6.13`. Use ECM only if KF6's config
     files demand it.
   - Plugin: `ProtonDriveOverlayPlugin : KOverlayIconPlugin`, registered with
-    `K_PLUGIN_CLASS_WITH_JSON(ProtonDriveOverlayPlugin, "protondrive_overlay.json")`. For now `getOverlays` returns
+    `Q_PLUGIN_METADATA(IID "…" FILE "protondrive_overlay.json")` (amended in Task 5: not `K_PLUGIN_CLASS_WITH_JSON`). For now `getOverlays` returns
     `{}`.
   - JSON: `{"KPlugin": {"Id": "protondrive_overlay", "Name": "Proton Drive", "Description": "Sync status icons for Proton Drive files"}}`.
 - [ ] **Step 5: Run `check.sh`.** Expected: PASS.

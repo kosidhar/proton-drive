@@ -47,7 +47,9 @@ The owner chose B on 2026-12-01.
   and KF6 KIOCore, built with CMake.
 - **Source:** in `linux/dolphin/overlay/`, next to the service menu.
 - **Where it's installed:** `kf6/overlayicon/protondrive_overlay.so` under the Qt 6 plugin folder, with JSON metadata
-  via `K_PLUGIN_CLASS_WITH_JSON`. Dolphin 26.08 loads plugins from `kf6/overlayicon` (checked in its library).
+  via `Q_PLUGIN_METADATA`. Dolphin 26.08 loads plugins from `kf6/overlayicon` (checked in its library), and it casts
+  `QPluginLoader::instance()` straight to `KOverlayIconPlugin`, so the plugin class itself is the Qt plugin instance (not
+  a `KPluginFactory`, which `K_PLUGIN_CLASS_WITH_JSON` would make).
 
 **`getOverlays(url)`** is called on Dolphin's thread for each item. It returns at once, from memory only:
 
