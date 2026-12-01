@@ -7,8 +7,11 @@
 #include <sys/stat.h>
 
 QString controlSocketPath(const QProcessEnvironment &env, uint uid) {
-    const QString runtimeDir = env.value(QStringLiteral("XDG_RUNTIME_DIR"));
-    if (!runtimeDir.isEmpty()) return runtimeDir + QStringLiteral("/protondrive/control.sock");
+    QString runtimeDir = env.value(QStringLiteral("XDG_RUNTIME_DIR"));
+    if (!runtimeDir.isEmpty()) {
+        if (runtimeDir.endsWith(QLatin1Char('/'))) runtimeDir.chop(1);  // like path.join: no "//"
+        return runtimeDir + QStringLiteral("/protondrive/control.sock");
+    }
     QString tmp = QStringLiteral("/tmp");
     for (const char *name : {"TMPDIR", "TMP", "TEMP"}) {
         const QString value = env.value(QString::fromLatin1(name));

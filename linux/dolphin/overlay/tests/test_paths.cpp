@@ -36,6 +36,11 @@ private Q_SLOTS:
         QCOMPARE(controlSocketPath(env({{"TMP", "/b"}, {"TEMP", "/c"}}), 7), QStringLiteral("/b/protondrive-7/control.sock"));
         QCOMPARE(controlSocketPath(env({{"TMPDIR", ""}, {"TMP", "/b"}}), 7), QStringLiteral("/b/protondrive-7/control.sock"));
     }
+    void controlSocketRuntimeDirTrailingSlashMakesNoDoubleSlash() {
+        QCOMPARE(controlSocketPath(env({{"XDG_RUNTIME_DIR", "/run/user/1000/"}}), 1000),
+                 QStringLiteral("/run/user/1000/protondrive/control.sock"));
+        QCOMPARE(controlSocketPath(env({{"XDG_RUNTIME_DIR", "/"}}), 1000), QStringLiteral("/protondrive/control.sock"));
+    }
     void controlSocketKeepsRootAlone() {
         QCOMPARE(controlSocketPath(env({{"TMPDIR", "/"}}), 7), QStringLiteral("/protondrive-7/control.sock"));
     }

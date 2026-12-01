@@ -13,7 +13,7 @@ find_package(KF6CoreAddons 6.13 REQUIRED)
 
 # The logic (no KIO), which the plugin and the tests both link
 add_library(protondrive_overlay_core STATIC)
-target_sources(protondrive_overlay_core PRIVATE src/emblems.cpp src/emblems.h src/paths.cpp src/paths.h src/httpreply.cpp src/httpreply.h)
+target_sources(protondrive_overlay_core PRIVATE src/emblems.cpp src/emblems.h src/paths.cpp src/paths.h src/httpreply.cpp src/httpreply.h src/logging.cpp src/logging.h src/daemonclient.cpp src/daemonclient.h)
 target_include_directories(protondrive_overlay_core PUBLIC src)
 target_link_libraries(protondrive_overlay_core PUBLIC Qt6::Core Qt6::Network)
 set_target_properties(protondrive_overlay_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -40,3 +40,7 @@ add_dependencies(test_plugin_loads protondrive_overlay)
 add_overlay_test(test_emblems tests/test_emblems.cpp)
 add_overlay_test(test_paths tests/test_paths.cpp)
 add_overlay_test(test_httpreply tests/test_httpreply.cpp)
+
+# The fake daemon the client tests (and the plugin tests) talk to
+add_overlay_test(test_daemonclient tests/test_daemonclient.cpp)
+target_sources(test_daemonclient PRIVATE tests/fakedaemon.cpp tests/fakedaemon.h)
