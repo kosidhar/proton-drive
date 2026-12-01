@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """A stand-in for the Proton Drive daemon's file manager routes, serving made-up states (#593).
 
-  dolphin-fake-daemon.py DRIVE_DIR
+  dolphin-fake-daemon.py [--i-am-in-a-container] DRIVE_DIR
 
 Listens on $XDG_RUNTIME_DIR/protondrive/control.sock (the folder is made 0700) and answers what the Dolphin overlay
 plugin asks: GET /fm/root (plain mode), GET /fm/states?path=, and GET /fm/events (chunked NDJSON: a hello, then a
-ping every 30 s). Every item has one state, so one screenshot shows every emblem. Nothing here is real data.
+ping every 30 s). It replaces any socket already at that path, which on a real machine is the real daemon's, so it
+refuses to run outside a container (no /.dockerenv) unless given --i-am-in-a-container. Every item has one state, so one screenshot shows every emblem. Nothing here is real data.
 """
 import json
 import os
@@ -16,7 +17,9 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
-DRIVE = os.path.abspath(sys.argv[1])
+ARGS = [a for a in sys.argv[1:] if a != "--i-am-in-a-container"]
+IN_CONTAINER = os.path.exists("/.dockerenv") or "--i-am-in-a-container" in sys.argv[1:]
+DRIVE = os.path.abspath(ARGS[0]) if ARGS else ""
 
 # name -> state; a folder named here is listed at the top of the drive. None: no emblem
 ITEMS = {
@@ -85,6 +88,8 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 def main():
+    if not ARGS or not IN_CONTAINER:
+        sys.exit("usage: dolphin-fake-daemon.py [--i-am-in-a-container] DRIVE_DIR (container only: it would replace the real daemon's socket)")
     runtime = os.environ["XDG_RUNTIME_DIR"]
     folder = os.path.join(runtime, "protondrive")
     os.makedirs(folder, mode=0o700, exist_ok=True)

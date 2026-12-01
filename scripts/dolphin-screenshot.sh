@@ -7,12 +7,15 @@
 # ubuntu:26.10 (newer Qt), which also proves it loads forward. A fake daemon (scripts/dolphin-fake-daemon.py) serves
 # made-up files, one per emblem; Dolphin runs on a virtual screen in icon view. Writes OUTPUT_DIR/dolphin.png and
 # OUTPUT_DIR/dolphin.log (Dolphin's output with plugin debugging on). Exits non-zero if the plugin failed to load or
-# no screenshot was taken. Nothing on this computer changes except OUTPUT_DIR; the repo is mounted read-only.
+# no screenshot was taken. The only
+# things this changes on this computer are OUTPUT_DIR (which must be new or empty) and the docker images it builds or
+# pulls (protondrive-dolphin-plugin, ubuntu:26.10); the repo is mounted read-only.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:?usage: dolphin-screenshot.sh OUTPUT_DIR}"
 mkdir -p "$OUT"
+[[ -z "$(ls -A "$OUT")" ]] || { echo "dolphin-screenshot: $OUT is not empty; give a new or empty folder" >&2; exit 1; }
 OUT="$(cd "$OUT" && pwd)"
 IMAGE="${DOLPHIN_IMAGE:-ubuntu:26.10}"
 
@@ -26,7 +29,6 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$ROOT:/src:ro" -v 
     cp "$(find /tmp/build -name protondrive_overlay.so | head -n1)" /out/protondrive_overlay.so
   '
 
-rm -f "$OUT/dolphin.png" "$OUT/dolphin.log"
 echo "== running Dolphin ($IMAGE)"
 docker run --rm -v "$ROOT:/src:ro" -v "$OUT:/out" -e DEBIAN_FRONTEND=noninteractive "$IMAGE" bash -euo pipefail -c '
     apt-get update -qq
@@ -49,15 +51,21 @@ docker run --rm -v "$ROOT:/src:ro" -v "$OUT:/out" -e DEBIAN_FRONTEND=noninteract
     cp /src/scripts/dolphin-inner.sh /tmp/inner.sh
     chmod 755 /tmp/inner.sh /tmp/fake-daemon.py
     su u -c "XDG_RUNTIME_DIR=/run/user/$UID_U /tmp/inner.sh" || status=$?
-    cp /tmp/res/* /out/ 2>/dev/null || true
-    chmod a+r /out/* 2>/dev/null || true
+    for f in dolphin.png dolphin.log fake-daemon.log; do
+        [[ -f /tmp/res/$f ]] && cp /tmp/res/$f /out/$f && chmod a+r /out/$f
+    done
     exit ${status:-0}
 '
 [[ -s "$OUT/dolphin.png" ]] || { echo "dolphin-screenshot: no screenshot was taken (see $OUT/dolphin.log)" >&2; exit 1; }
-if grep -Eiq "protondrive_overlay[^\n]*(fail|error|cannot|undefined)|(fail|error|cannot|undefined)[^\n]*protondrive_overlay" "$OUT/dolphin.log"; then
-    echo "dolphin-screenshot: Dolphin could not load the plugin:" >&2
-    grep -Ei "protondrive_overlay" "$OUT/dolphin.log" | head -n 10 >&2
+# Positive evidence that the plugin loaded (Qt logs it with QT_DEBUG_PLUGINS=1), no failure for it, and that it then
+# asked the fake daemon for the folder's states
+LOG="$OUT/dolphin.log"
+if grep -Ei "protondrive_overlay.*(cannot|can.t|fail|error|undefined|not a valid)" "$LOG" >&2; then
+    echo "dolphin-screenshot: Dolphin could not load the plugin" >&2
     exit 1
 fi
-grep -q "protondrive_overlay" "$OUT/dolphin.log" || { echo "dolphin-screenshot: Dolphin never looked at the plugin" >&2; exit 1; }
+grep -q 'protondrive_overlay\.so" loaded library' "$LOG" \
+    || { echo "dolphin-screenshot: Dolphin did not report loading the plugin (see $LOG)" >&2; exit 1; }
+grep -q "GET /fm/states" "$OUT/fake-daemon.log" \
+    || { echo "dolphin-screenshot: the plugin never asked the fake daemon for states (see $OUT/fake-daemon.log)" >&2; exit 1; }
 echo "wrote $OUT/dolphin.png"

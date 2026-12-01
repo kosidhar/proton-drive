@@ -13,7 +13,7 @@ printf '[Dolphin]\nVersion=4\nViewMode=0\nIconSize=96\nPreviewsShown=false\n' >"
 printf '[Dolphin]\nVersion=4\nViewMode=0\nIconSize=96\nPreviewsShown=false\n' >"$HOME/.local/share/dolphin/view_properties/global/.directory"
 printf '[General]\nRememberOpenedTabs=false\nGlobalViewProps=true\n\n[MainWindow]\nWidth=1000\nHeight=640\n' >"$HOME/.config/dolphinrc"
 
-python3 /tmp/fake-daemon.py "$DRIVE" >/tmp/res/fake-daemon.log 2>&1 &
+python3 /tmp/fake-daemon.py --i-am-in-a-container "$DRIVE" >/tmp/res/fake-daemon.log 2>&1 &
 for _ in $(seq 50); do [[ -S "$XDG_RUNTIME_DIR/protondrive/control.sock" ]] && break; sleep 0.1; done
 
 printf '[Icons]\nTheme=breeze\n\n[General]\nColorScheme=BreezeLight\n' >"$HOME/.config/kdeglobals"
