@@ -1,6 +1,7 @@
 // The HTTP reply parsers: a whole reply (Content-Length, chunked, until close) and the line stream, bounded.
 #include "httpreply.h"
 
+#include <QElapsedTimer>
 #include <QTest>
 
 using S = HttpState;
@@ -209,6 +210,39 @@ private Q_SLOTS:
         QCOMPARE(s.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), S::Error);
         HttpLineStream t(1024);
         QCOMPARE(t.feed("junk\r\n\r\n"), S::Error);
+    }
+    void aHugeFeedOfTinyChunksTakesLinearTime() {
+        constexpr int n = 100000;
+        QByteArray chunks;
+        chunks.reserve(n * 6);
+        for (int i = 0; i < n; ++i) chunks += "1\r\nx\r\n";
+        chunks += "0\r\n\r\n";
+        const QByteArray head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+        QElapsedTimer timer;
+        timer.start();
+        HttpReply r(kMaxStatesBody);
+        QCOMPARE(r.feed(head + chunks), S::Done);
+        QCOMPARE(r.body(), QByteArray(n, 'x'));
+        QVERIFY2(timer.elapsed() < 2000, "a feed of many tiny chunks took too long");
+
+        timer.restart();
+        HttpLineStream s(1024);
+        QByteArray lines = head;
+        for (int i = 0; i < n; ++i) lines += "2\r\nx\n\r\n";
+        lines += "0\r\n\r\n";
+        QCOMPARE(s.feed(lines), S::Done);
+        QCOMPARE(s.takeLines().size(), qsizetype(n));
+        QVERIFY2(timer.elapsed() < 2000, "a line stream feed of many tiny chunks took too long");
+
+        // A long line arriving a byte at a time must not rescan or move what it already has
+        timer.restart();
+        HttpLineStream l(kMaxEventLine);
+        l.feed(head);
+        for (int i = 0; i < 200000; ++i) QCOMPARE(l.feed("1\r\nx\r\n"), S::Incomplete);
+        QCOMPARE(l.feed("1\r\n\n\r\n"), S::Incomplete);
+        QCOMPARE(l.takeLines().value(0).size(), qsizetype(200000));
+        QVERIFY2(timer.elapsed() < 3000, "a long line fed in tiny pieces took too long");
     }
     void theLimitsAreTheDocumentedOnes() {
         QCOMPARE(kMaxStatesBody, qsizetype(64 * 1024 * 1024));

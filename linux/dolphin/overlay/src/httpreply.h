@@ -50,12 +50,15 @@ public:
 
     State feed(QByteArrayView data);
     int status() const;
-    QList<QByteArray> takeLines(); // complete non-empty lines, without their line ending
+    // Complete non-empty lines, without their line ending. The caller must call this after every feed(): the lines
+    // waiting here are not capped, only a single line is.
+    QList<QByteArray> takeLines();
     QString error() const;
 
 private:
     std::unique_ptr<httpdetail::Decoder> m_dec;
     QByteArray m_pending;
+    qsizetype m_scanned = 0;
     QList<QByteArray> m_lines;
     qsizetype m_maxLine;
 };
