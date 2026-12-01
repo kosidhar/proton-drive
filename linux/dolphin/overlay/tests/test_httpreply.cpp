@@ -211,6 +211,23 @@ private Q_SLOTS:
         HttpLineStream t(1024);
         QCOMPARE(t.feed("junk\r\n\r\n"), S::Error);
     }
+    void headersSplitAcrossFeedsDoNotBreakTheTrailerSearch() {
+        // The second feed completes the headers and also holds the zero chunk and the empty trailer
+        HttpReply r(1024);
+        QCOMPARE(r.feed("HTTP/1.1 200 OK\r\nTransfer-Enc"), S::Incomplete);
+        QCOMPARE(r.feed("oding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"), S::Done);
+        QCOMPARE(r.body(), QByteArray("x"));
+
+        // The same with a trailer line, and for the line stream
+        HttpReply t(1024);
+        QCOMPARE(t.feed("HTTP/1.1 200 OK\r\nTransfer-Enc"), S::Incomplete);
+        QCOMPARE(t.feed("oding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-T: 1\r\n\r\n"), S::Done);
+
+        HttpLineStream s(1024);
+        QCOMPARE(s.feed("HTTP/1.1 200 OK\r\nTransfer-Enc"), S::Incomplete);
+        QCOMPARE(s.feed("oding: chunked\r\n\r\n2\r\nx\n\r\n0\r\n\r\n"), S::Done);
+        QCOMPARE(s.takeLines(), QList<QByteArray>{"x"});
+    }
     void aHugeFeedOfTinyChunksTakesLinearTime() {
         constexpr int n = 100000;
         QByteArray chunks;

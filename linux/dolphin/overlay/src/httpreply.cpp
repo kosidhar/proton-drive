@@ -70,10 +70,16 @@ private:
     }
 
     void done() {
-        m_phase = Phase::Finished;
+        setPhase(Phase::Finished);
         m_state = HttpState::Done;
         m_buf.clear();
         m_pos = 0;
+    }
+
+    // Every phase change goes through here so a search offset from one phase never leaks into the next
+    void setPhase(Phase p) {
+        m_phase = p;
+        m_scan = 0;
     }
 
     qsizetype avail() const { return m_buf.size() - m_pos; }
@@ -128,7 +134,7 @@ private:
             return false;
         }
         if (chunked) {
-            m_phase = Phase::ChunkSize;
+            setPhase(Phase::ChunkSize);
         } else if (length >= 0) {
             if (m_maxBody >= 0 && length > m_maxBody) return fail(QStringLiteral("The reply body is too large"));
             m_remaining = length;
@@ -136,9 +142,9 @@ private:
                 done();
                 return false;
             }
-            m_phase = Phase::Length;
+            setPhase(Phase::Length);
         } else {
-            m_phase = Phase::UntilClose;
+            setPhase(Phase::UntilClose);
         }
         return true;
     }
@@ -188,10 +194,10 @@ private:
         m_remaining = size.toLongLong(nullptr, 16);
         m_pos += eol + 2;
         if (m_remaining == 0) {
-            m_phase = Phase::Trailer;
+            setPhase(Phase::Trailer);
             m_trailerBytes = 0;
         } else {
-            m_phase = Phase::ChunkData;
+            setPhase(Phase::ChunkData);
         }
         return true;
     }
@@ -202,7 +208,7 @@ private:
         if (!deliver(n)) return false;
         m_remaining -= n;
         if (m_remaining == 0) {
-            m_phase = Phase::ChunkEnd;
+            setPhase(Phase::ChunkEnd);
             return true;
         }
         return false;
@@ -212,7 +218,7 @@ private:
         if (avail() < 2) return false;
         if (m_buf[m_pos] != '\r' || m_buf[m_pos + 1] != '\n') return fail(QStringLiteral("Malformed chunk"));
         m_pos += 2;
-        m_phase = Phase::ChunkSize;
+        setPhase(Phase::ChunkSize);
         return true;
     }
 
