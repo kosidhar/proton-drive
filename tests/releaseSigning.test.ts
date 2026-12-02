@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -74,5 +75,130 @@ describe('release signing (#523)', () => {
     test('makeKey makes a key the tests can sign with', () => {
         const home = newGnupgHome();
         expect(makeKey(home)).toMatch(/^[0-9A-F]{40}$/);
+    });
+});
+
+// This version's release files, in the order SHA256SUMS lists them
+function releaseFiles(version: string): string[] {
+    const base = `kosidhar-protondrive-${version}-linux`;
+    return [`${base}-amd64.deb`, `${base}-x86_64.rpm`, `${base}-x86_64.tar.gz`, `${base}-x86_64.AppImage`, 'PKGBUILD'];
+}
+
+interface Release {
+    root: string;
+    dist: string;
+    gnupg: string;
+    fpr: string;
+    files: string[];
+    rpmsignLog: string;
+    env: Record<string, string | undefined>;
+    run(script: string, args?: string[]): { status: number | null; stdout: string; stderr: string };
+}
+
+// A copy of the release scripts in a temporary tree, pinned to a throwaway key, with dummy release files (and an old
+// version's .deb) and a stub rpmsign that logs its arguments and appends "signed" to the .rpm
+function makeRelease(opts: { version?: string; signingSubkey?: boolean } = {}): Release {
+    const version = opts.version ?? '9.9.9';
+    const tree = tempDir('pd-release-');
+    const linux = path.join(tree, 'packaging/linux');
+    mkdirSync(linux, { recursive: true });
+    for (const script of ['sign-release.sh', 'check-signatures.sh']) {
+        const src = path.join(root, 'packaging/linux', script);
+        if (existsSync(src)) {
+            copyFileSync(src, path.join(linux, script));
+            chmodSync(path.join(linux, script), 0o755);
+        }
+    }
+    const gnupg = newGnupgHome();
+    const fpr = makeKey(gnupg, { signingSubkey: opts.signingSubkey });
+    writeFileSync(path.join(linux, 'release-key.sh'), `RELEASE_KEY_FINGERPRINT=${fpr}\nRELEASE_KEY_FILE=${KEY_FILE}\n`);
+    writeFileSync(path.join(linux, KEY_FILE), gpg(gnupg, ['--armor', '--export', fpr]).stdout);
+    writeFileSync(path.join(tree, 'package.json'), JSON.stringify({ version }));
+    const dist = path.join(tree, 'dist/release');
+    mkdirSync(dist, { recursive: true });
+    const files = releaseFiles(version);
+    for (const name of [...files, 'kosidhar-protondrive-0.1.0-linux-amd64.deb']) writeFileSync(path.join(dist, name), `${name}\n`);
+    const bin = path.join(tree, 'bin');
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'rpmsign'), '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$RPMSIGN_LOG"\nfor last; do :; done\nprintf \'signed\\n\' >> "$last"\n');
+    chmodSync(path.join(bin, 'rpmsign'), 0o755);
+    const rpmsignLog = path.join(tree, 'rpmsign.log');
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GNUPGHOME: gnupg, RPMSIGN_LOG: rpmsignLog };
+    const run = (script: string, args: string[] = []) => {
+        const r = spawnSync(path.join(linux, script), args, { encoding: 'utf8', env, cwd: tree });
+        return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+    return { root: tree, dist, gnupg, fpr, files, rpmsignLog, env, run };
+}
+
+const sha256 = (file: string): string => createHash('sha256').update(readFileSync(file)).digest('hex');
+const rpmsignCalls = (release: Release): string[] =>
+    existsSync(release.rpmsignLog) ? readFileSync(release.rpmsignLog, 'utf8').trim().split('\n') : [];
+
+// What a signed release looks like: SHA256SUMS lists this version's files with their current hashes, and
+// SHA256SUMS.asc is a valid signature over it from the pinned key
+function expectSigned(release: Release): void {
+    const sums = readFileSync(path.join(release.dist, 'SHA256SUMS'), 'utf8').trim().split('\n');
+    const parsed = sums.map((line) => line.match(/^([0-9a-f]{64}) {2}(.+)$/));
+    expect(parsed.every(Boolean)).toBe(true);
+    expect(parsed.map((m) => m![2])).toEqual(release.files);
+    for (const m of parsed) expect(m![1]).toBe(sha256(path.join(release.dist, m![2])));
+    const verified = gpg(release.gnupg, ['--status-fd', '1', '--verify', path.join(release.dist, 'SHA256SUMS.asc'), path.join(release.dist, 'SHA256SUMS')]);
+    expect(verified.stdout).toMatch(new RegExp(`^\\[GNUPG:\\] VALIDSIG .* ${release.fpr}$`, 'm'));
+    expect(readFileSync(path.join(release.dist, KEY_FILE), 'utf8')).toBe(readFileSync(path.join(release.root, 'packaging/linux', KEY_FILE), 'utf8'));
+}
+
+describe('sign-release.sh (#523)', () => {
+    test('signs the .rpm, then writes SHA256SUMS for this version and signs it', () => {
+        const release = makeRelease();
+        const result = release.run('sign-release.sh');
+        expect(result.stderr).toBe('');
+        expect(result.status).toBe(0);
+        const calls = rpmsignCalls(release);
+        expect(calls).toHaveLength(1);
+        for (const part of ['--addsign', `_gpg_name ${release.fpr}`, '_gpg_digest_algo sha256', path.join(release.dist, release.files[1])]) {
+            expect(calls[0]).toContain(part);
+        }
+        // The stub's "signed" line is in the .rpm the checksum covers: the checksums came after the rpm signature
+        expect(readFileSync(path.join(release.dist, release.files[1]), 'utf8')).toEndWith('signed\n');
+        expectSigned(release);
+    });
+
+    test('running it again still leaves a valid signature over the current files', () => {
+        const release = makeRelease();
+        expect(release.run('sign-release.sh').status).toBe(0);
+        expect(release.run('sign-release.sh').status).toBe(0);
+        expect(rpmsignCalls(release)).toHaveLength(2);
+        expectSigned(release);
+    });
+
+    test("stops before signing anything when the key isn't in the keyring", () => {
+        const release = makeRelease();
+        writeFileSync(path.join(release.root, 'packaging/linux/release-key.sh'), `RELEASE_KEY_FINGERPRINT=0123456789ABCDEF0123456789ABCDEF01234567\nRELEASE_KEY_FILE=${KEY_FILE}\n`);
+        const result = release.run('sign-release.sh');
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("isn't in your keyring");
+        expect(rpmsignCalls(release)).toEqual([]);
+        expect(existsSync(path.join(release.dist, 'SHA256SUMS'))).toBe(false);
+        expect(existsSync(path.join(release.dist, 'SHA256SUMS.asc'))).toBe(false);
+    });
+
+    test("stops when the repository's key file isn't the pinned key", () => {
+        const release = makeRelease();
+        const other = makeKey(release.gnupg);
+        writeFileSync(path.join(release.root, 'packaging/linux', KEY_FILE), gpg(release.gnupg, ['--armor', '--export', other]).stdout);
+        const result = release.run('sign-release.sh');
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("doesn't match");
+        expect(rpmsignCalls(release)).toEqual([]);
+    });
+
+    test('a missing package stops it before signing', () => {
+        const release = makeRelease();
+        rmSync(path.join(release.dist, release.files[3]));
+        const result = release.run('sign-release.sh');
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain('is missing: run packaging/linux/package.sh first');
+        expect(rpmsignCalls(release)).toEqual([]);
     });
 });
