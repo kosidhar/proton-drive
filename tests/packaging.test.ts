@@ -472,3 +472,101 @@ describe('recommends for the Files extension and the tray (#506)', () => {
         expect(install).toContain('AppIndicator and KStatusNotifierItem Support');
     });
 });
+
+describe("Dolphin's status icons plugin in the packages (#593)", () => {
+    const root = path.join(import.meta.dir, '..');
+    const dir = path.join(root, 'packaging', 'linux');
+    const read = (name: string): string => readFileSync(path.join(dir, name), 'utf8');
+    const BUILD = path.join(dir, 'build-dolphin-plugin.sh');
+
+    test('build-dolphin-plugin.sh builds in the pinned Debian 13 image, offline, as the calling user, and tests before copying out', () => {
+        accessSync(BUILD, constants.X_OK);
+        expect(Bun.spawnSync(['bash', '-n', BUILD]).exitCode).toBe(0);
+        const sh = read('build-dolphin-plugin.sh');
+        for (const part of [
+            'dolphin-plugin.Dockerfile',
+            '--network none',
+            '--user "$(id -u):$(id -g)"',
+            ':/src:ro',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_COMPILE_WARNING_AS_ERROR=ON',
+            'ctest',
+            'protondrive_overlay.so',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        expect(sh.indexOf('ctest')).toBeLessThan(sh.indexOf('install -m644'));
+    });
+
+    test("build-dolphin-plugin.sh --native warns and removes an old plugin when KF6 KIO can't be found", () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-plugin-native-'));
+        try {
+            const bin = path.join(tmp, 'bin');
+            mkdirSync(bin);
+            put(path.join(bin, 'cmake'), '#!/bin/sh\nexit 1\n', 0o755);
+            for (const tool of ['dirname', 'mkdir', 'rm']) {
+                symlinkSync(Bun.which(tool)!, path.join(bin, tool));
+            }
+            const fake = path.join(tmp, 'repo');
+            put(path.join(fake, 'packaging/linux/build-dolphin-plugin.sh'), readFileSync(BUILD, 'utf8'), 0o755);
+            put(path.join(fake, 'linux/dolphin/overlay/CMakeLists.txt'), '');
+            put(path.join(fake, 'release/protondrive_overlay.so'));
+            const p = Bun.spawnSync(
+                ['/bin/bash', path.join(fake, 'packaging/linux/build-dolphin-plugin.sh'), '--native'],
+                { env: { PATH: bin, HOME: tmp }, stdout: 'pipe', stderr: 'pipe' },
+            );
+            const err = p.stderr.toString();
+            expect(p.exitCode).toBe(0);
+            expect(err).toContain('warning');
+            expect(err).toContain('Dolphin');
+            expect(existsSync(path.join(fake, 'release/protondrive_overlay.so'))).toBe(false);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    test('package.sh builds the plugin with the release binaries, stages it for every format, and keeps it out of the glibc check', () => {
+        const sh = read('package.sh');
+        expect(sh).toContain('"$HERE/build-dolphin-plugin.sh"\n');
+        expect(sh).toContain('"$HERE/build-dolphin-plugin.sh" --native');
+        expect(sh).toContain('usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so');
+        expect(sh).toContain('install -Dm644');
+        const glibcCall = sh.split('\n').find((l) => l.includes('glibc-min.sh" '))!;
+        expect(glibcCall).toContain('protondrive"');
+        expect(glibcCall).toContain('protondrive-gui"');
+        expect(glibcCall).toContain('protondrive-vfs"');
+        expect(glibcCall).not.toContain('protondrive_overlay');
+    });
+
+    test('package.sh --skip-build stops when a release build has no plugin', () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-noplugin-'));
+        try {
+            const bin = path.join(tmp, 'bin');
+            mkdirSync(bin);
+            for (const tool of ['dirname', 'python3', 'date', 'uname', 'mkdir']) {
+                symlinkSync(Bun.which(tool)!, path.join(bin, tool));
+            }
+            const fake = path.join(tmp, 'repo');
+            put(path.join(fake, 'packaging/linux/package.sh'), read('package.sh'), 0o755);
+            put(path.join(fake, 'package.json'), '{"version":"0.0.0"}');
+            mkdirSync(path.join(fake, 'release'), { recursive: true });
+            const run = (args: string[]) => {
+                const p = Bun.spawnSync(
+                    ['/bin/bash', path.join(fake, 'packaging/linux/package.sh'), ...args],
+                    { env: { PATH: bin, HOME: tmp }, stdout: 'pipe', stderr: 'pipe' },
+                );
+                return { code: p.exitCode, err: p.stderr.toString() };
+            };
+            const release = run(['--skip-build', '--formats', 'tar']);
+            expect(release.code).toBe(1);
+            expect(release.err).toContain('release/protondrive_overlay.so');
+            expect(release.err).toContain('--skip-build');
+            // --native goes on without it, and fails later, at the programs that are missing
+            const native = run(['--skip-build', '--native', '--formats', 'tar']);
+            expect(native.err).not.toContain('error: release/protondrive_overlay.so is missing');
+            expect(native.err).toContain('Dolphin');
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+});

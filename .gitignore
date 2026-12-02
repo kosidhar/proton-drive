@@ -21,3 +21,4 @@ __pycache__/
 *.pyc
 # also a node_modules symlink (agent worktrees link the main checkout's)
 node_modules
+linux/dolphin/overlay/build-native/
