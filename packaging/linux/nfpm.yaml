@@ -8,7 +8,7 @@ section: net
 priority: optional
 maintainer: ${PROTONDRIVE_MAINTAINER}
 vendor: Kosidhar
-homepage: https://github.com/kosidhar/proton-drive
+homepage: https://github.com/kosidhar/proton-drive-linux
 license: MIT AND GPL-3.0-only
 description: |-
   Native Linux desktop client and two-way folder sync daemon for Proton Drive.

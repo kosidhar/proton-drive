@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Please check that you're on the [latest release](https://github.com/kosidhar/proton-drive/releases) first.
+        Thanks for reporting. Please check that you're on the [latest release](https://github.com/kosidhar/proton-drive-linux/releases) first.
 
-        **A security problem?** Don't post it here: [SECURITY.md](https://github.com/kosidhar/proton-drive/blob/main/SECURITY.md) says how to report it privately.
+        **A security problem?** Don't post it here: [SECURITY.md](https://github.com/kosidhar/proton-drive-linux/blob/main/SECURITY.md) says how to report it privately.
 
         Logs and file names can be personal. Remove anything you don't want public before you submit.
   - type: input
