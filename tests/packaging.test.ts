@@ -69,6 +69,35 @@ describe('Arch PKGBUILD package()', () => {
     });
 });
 
+describe('Arch PKGBUILD package() and Plasma 5 (#617)', () => {
+    test('leaves out the Plasma 5 plugin: Arch has no Plasma 5', () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-pkgbuild-kf5-'));
+        try {
+            const ver = Bun.spawnSync(['bash', '-c', 'source "$1" && printf %s "$pkgver"', 'bash', PKGBUILD])
+                .stdout.toString();
+            const srcdir = path.join(tmp, 'src');
+            const pkgdir = path.join(tmp, 'pkg');
+            const root = path.join(srcdir, `kosidhar-protondrive-${ver}-linux-x86_64`);
+            put(path.join(root, 'bin', 'protondrive'), '#!/bin/sh\n', 0o755);
+            put(path.join(root, 'share', 'applications', 'x.desktop'));
+            put(path.join(root, 'lib', 'qt6', 'plugins', 'kf6', 'overlayicon', 'protondrive_overlay.so'));
+            put(path.join(root, 'lib', 'qt5', 'plugins', 'kf5', 'overlayicon', 'protondrive_overlay.so'));
+            mkdirSync(pkgdir, { recursive: true });
+            const run = Bun.spawnSync(['bash', '-c', 'source "$1" && package', 'bash', PKGBUILD], {
+                env: { ...process.env, srcdir, pkgdir, CARCH: 'x86_64' },
+                stdout: 'pipe',
+                stderr: 'pipe',
+            });
+            expect(run.exitCode).toBe(0);
+            const lib = path.join(pkgdir, 'usr', 'lib');
+            expect(existsSync(path.join(lib, 'qt6', 'plugins', 'kf6', 'overlayicon', 'protondrive_overlay.so'))).toBe(true);
+            expect(existsSync(path.join(lib, 'qt5'))).toBe(false);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+});
+
 describe('Docs and Sheets file types', () => {
     const dir = path.join(import.meta.dir, '..', 'packaging', 'linux');
     const read = (name: string): string => readFileSync(path.join(dir, name), 'utf8');
@@ -647,6 +676,45 @@ describe('the Plasma 5 plugin build (#617)', () => {
         expect(sh).toContain('dolphin-plugin-kf5.Dockerfile');
         expect(sh).toContain('-DQT_MAJOR_VERSION=5');
         expect(sh.match(/ctest --test-dir/g)?.length).toBe(2);
+    });
+
+    test('package.sh stages the KF5 plugin for every format and strips it', () => {
+        const sh = read('packaging/linux/package.sh');
+        expect(sh).toContain('"$ROOT/release/protondrive_overlay_kf5.so"');
+        expect(sh).toContain('"$STAGE/usr/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"');
+        expect(sh).toMatch(/strip --strip-unneeded "\$STAGE\/usr\/lib\/qt5\/plugins\/kf5\/overlayicon\/protondrive_overlay\.so"/);
+    });
+
+    test('package.sh --skip-build stops when a release build has no KF5 plugin, and --native warns', () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-nokf5-'));
+        try {
+            const bin = path.join(tmp, 'bin');
+            mkdirSync(bin);
+            for (const tool of ['dirname', 'python3', 'date', 'uname', 'mkdir']) {
+                symlinkSync(Bun.which(tool)!, path.join(bin, tool));
+            }
+            const fake = path.join(tmp, 'repo');
+            put(path.join(fake, 'packaging/linux/package.sh'), read('packaging/linux/package.sh'), 0o755);
+            put(path.join(fake, 'package.json'), '{"version":"0.0.0"}');
+            put(path.join(fake, 'release/protondrive_overlay.so'));
+            const run = (args: string[]) => {
+                const p = Bun.spawnSync(
+                    ['/bin/bash', path.join(fake, 'packaging/linux/package.sh'), ...args],
+                    { env: { PATH: bin, HOME: tmp }, stdout: 'pipe', stderr: 'pipe' },
+                );
+                return { code: p.exitCode, err: p.stderr.toString() };
+            };
+            const release = run(['--skip-build', '--formats', 'tar']);
+            expect(release.code).toBe(1);
+            expect(release.err).toContain('error: release/protondrive_overlay_kf5.so is missing: build without --skip-build');
+            const native = run(['--skip-build', '--native', '--formats', 'tar']);
+            expect(native.err).not.toContain('error: release/protondrive_overlay_kf5.so is missing');
+            expect(native.err).toContain(
+                'warning: release/protondrive_overlay_kf5.so is missing, so the packages have no Dolphin status icons for Plasma 5',
+            );
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
     });
 
     test('CMakeLists.txt configures with Ubuntu 22.04\'s CMake and takes QT_MAJOR_VERSION', () => {

@@ -7,6 +7,7 @@
 # A Qt plugin is staged where Arch's Qt looks (usr/lib/qt6/plugins), so Arch takes it as is. The .deb and .rpm get it
 # in their own distributions' Qt folders instead (#593): /usr/lib/<multiarch triplet>/qt6/plugins on Debian and
 # /usr/lib64/qt6/plugins on Fedora, through per-packager entries. Those folders are the system's, never owned here.
+# The Plasma 5 build (usr/lib/qt5/plugins, #617) goes the same way into Qt 5's folders.
 #
 # Usage: packaging/linux/nfpm-contents.sh STAGE [DEB_MULTIARCH]   (package.sh splices the output into nfpm.yaml)
 set -euo pipefail
@@ -20,7 +21,7 @@ OWN_DIRS=(usr/share/protondrive usr/share/protondrive/tray usr/share/licenses/ko
 quote() { printf "'%s'" "${1//\'/\'\'}"; }
 
 cd "$STAGE"
-if [ -n "$(find usr/lib/qt6/plugins \( -type f -o -type l \) -print -quit 2>/dev/null)" ] && [ -z "$DEB_MULTIARCH" ]; then
+if [ -n "$(find usr/lib/qt6/plugins usr/lib/qt5/plugins \( -type f -o -type l \) -print -quit 2>/dev/null)" ] && [ -z "$DEB_MULTIARCH" ]; then
   echo "nfpm-contents.sh: a Qt plugin is staged, so the Debian multiarch triplet is needed" >&2
   exit 1
 fi
@@ -33,7 +34,7 @@ done | LC_ALL=C sort -z | while IFS= read -r -d '' rel; do
   else
     if [ -x "$rel" ]; then mode=0755; else mode=0644; fi
     case "$rel" in
-      usr/lib/qt6/plugins/*)
+      usr/lib/qt6/plugins/* | usr/lib/qt5/plugins/*)
         printf '  - src: %s\n    dst: %s\n    packager: deb\n    file_info: { mode: %s }\n' \
           "$(quote "$STAGE/$rel")" "$(quote "/usr/lib/$DEB_MULTIARCH/${rel#usr/lib/}")" "$mode"
         printf '  - src: %s\n    dst: %s\n    packager: rpm\n    file_info: { mode: %s }\n' \
