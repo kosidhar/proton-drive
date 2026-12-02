@@ -587,3 +587,76 @@ describe("Dolphin's status icons plugin in the packages (#593)", () => {
         );
     });
 });
+
+describe("install.sh and Dolphin's status icons plugin (#593)", () => {
+    const sh = readFileSync(path.join(import.meta.dir, '..', 'packaging', 'linux', 'install.sh'), 'utf8');
+
+    test("install.sh --system puts Dolphin's plugin in Qt's plugin folder, and only in system mode", () => {
+        expect(sh).toContain('qt6_plugin_dirs() {');
+        expect(sh).toContain('qtpaths6');
+        expect(sh).toContain('qtpaths-qt6');
+        expect(sh).toContain('--query QT_INSTALL_PLUGINS');
+        const globs = ['/usr/lib/*-linux-gnu/qt6/plugins', '/usr/lib64/qt6/plugins', '/usr/lib/qt6/plugins'];
+        const at = globs.map((g) => sh.indexOf(g));
+        expect(at.every((i) => i >= 0)).toBe(true);
+        expect(at[0]!).toBeLessThan(at[1]!);
+        expect(at[1]!).toBeLessThan(at[2]!);
+        expect(sh).toContain('install -Dm644 "$src" "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"');
+        // The copy sits inside the system-mode block
+        expect(sh).toMatch(/if \[ "\$MODE" = "system" \]; then\n(?:(?!\n  fi\n)[\s\S])*install -Dm644 "\$src"/);
+        expect(sh).toContain('lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so');
+        expect(sh).toContain('release/protondrive_overlay.so');
+        expect(sh).toContain("Qt 6 isn't installed, so Dolphin's status icons were skipped");
+    });
+
+    test('install.sh --uninstall removes the plugin from every folder qt6_plugin_dirs names', () => {
+        expect(sh).toMatch(
+            /for \w+ in \$\(qt6_plugin_dirs\); do\n\s*rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"/,
+        );
+    });
+
+    describe('qt6_plugin_dirs', () => {
+        const fn = /^qt6_plugin_dirs\(\) \{\n[\s\S]*?^\}$/m.exec(sh)?.[0] ?? '';
+
+        function run(tmp: string, fakes: Record<string, string>): string[] {
+            // A fresh PATH folder holding only the fakes (the function calls no other tool), so a real qtpaths6
+            // on this machine can't answer
+            const bin = mkdtempSync(path.join(tmp, 'bin-'));
+            for (const [name, body] of Object.entries(fakes)) put(path.join(bin, name), body, 0o755);
+            const r = Bun.spawnSync(['/bin/bash', '-c', `${fn}\nqt6_plugin_dirs`], { env: { PATH: bin } });
+            return r.stdout.toString().split('\n').filter(Boolean);
+        }
+
+        // The folders the function falls back to that exist here, from the same three globs
+        const fallbacks = (): string[] =>
+            Bun.spawnSync([
+                'bash',
+                '-c',
+                'for d in /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do [ -d "$d" ] && echo "$d"; done; true',
+            ])
+                .stdout.toString()
+                .split('\n')
+                .filter(Boolean);
+
+        test('prefers what qtpaths6 says, and prints nothing without Qt 6', () => {
+            expect(fn).not.toBe('');
+            const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-qtdirs-'));
+            try {
+                const plugins = path.join(tmp, 'plugins');
+                mkdirSync(plugins);
+                expect(run(tmp, { qtpaths6: `#!/bin/sh\necho ${plugins}\n` })).toEqual([plugins, ...fallbacks()]);
+                // A folder that doesn't exist is left out
+                expect(run(tmp, { qtpaths6: `#!/bin/sh\necho ${path.join(tmp, 'nope')}\n` })).toEqual(fallbacks());
+                // Neither tool: only the usual places (nothing at all without Qt 6)
+                expect(run(tmp, {})).toEqual(fallbacks());
+                // qtpaths6 naming a usual place doesn't list it twice
+                const usual = fallbacks()[0];
+                if (usual) {
+                    expect(run(tmp, { 'qtpaths-qt6': `#!/bin/sh\necho ${usual}\n` })).toEqual(fallbacks());
+                }
+            } finally {
+                rmSync(tmp, { recursive: true, force: true });
+            }
+        });
+    });
+});

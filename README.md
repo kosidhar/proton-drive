@@ -80,7 +80,7 @@ The install guide also covers each package in detail, and how to uninstall safel
 | :--- | :--- |
 | GNOME (Files) | Everything: the drive, the status icons and the right-click menu |
 | Cinnamon (Nemo) | The drive, the app, the status icons and the right-click menu (needs `nemo-python`) |
-| KDE Plasma (Dolphin) | The drive, the app and the right-click menu, in a **Proton Drive** submenu. Dolphin has no status icons yet: they need a compiled KDE plugin, so the icons are for GNOME and Nemo only |
+| KDE Plasma (Dolphin) | The drive, the app, the right-click menu in a **Proton Drive** submenu, and on Plasma 6 the status icons, with the .deb, .rpm, Arch package or `install.sh --system` (not yet with the AppImage or `--user`) |
 | Anything else | The drive as a folder, the app, and the tray icon where the desktop supports one |
 
 It's used every day on GNOME. Other desktops are less tested, so reports are very welcome.

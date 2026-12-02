@@ -28,7 +28,7 @@ away.
   KStatusNotifierItem Support" extension.
 - **Cinnamon:** for Nemo's status icons and right-click menu, also install `nemo-python`, then restart Nemo (`nemo -q`).
 - **KDE Plasma:** Dolphin's right-click menu (a **Proton Drive** submenu) needs nothing more. It shows results as desktop
-  notifications.
+  notifications. On Plasma 6, Dolphin also shows the status icons after Dolphin is restarted (close every Dolphin window).
 
 To update, install the new version's `.deb` the same way.
 
