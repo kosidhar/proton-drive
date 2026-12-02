@@ -173,11 +173,11 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
     test("a plugin that won't load reaches the load message, and a bad tarball is a FAIL, not an abort (#593)", () => {
         const sh = read('packaging/linux/verify-release.sh');
         // The checker exits 1 on plugin-bad; as the container's last command that would read as "installing failed"
-        expect(sh.match(/^\s*python3 \/check-dolphin-plugin\.py \|\| true$/gm)?.length).toBe(3);
+        expect(sh.match(/^\s*python3 \/check-dolphin-plugin\.py \|\| true$/gm)?.length).toBe(5);
         expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
         // A missing or corrupt tarball must print FAIL and set failed=1 rather than abort under set -e
         expect(sh).not.toMatch(/^tar_listing="\$\(tar -tzf/m);
-        expect(sh).toMatch(/if tar_listing="\$\(tar -tzf "\$DIST\/\$TAR"\)" && grep -Fqx "\$PLUGIN_TAR_PATH" <<<"\$tar_listing"; then/);
+        expect(sh).toMatch(/if tar_listing="\$\(tar -tzf "\$DIST\/\$TAR"\)" && grep -Fqx "\$PLUGIN_TAR_PATH" <<<"\$tar_listing" \\\n\s*&& grep -Fqx "\$LOGIN_SCRIPT_TAR_PATH" <<<"\$tar_listing"; then/);
     });
 
     test('check-dolphin-plugin.py compiles and speaks plugin-ok / plugin-bad', () => {
@@ -192,8 +192,57 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
             rmSync(cache, { recursive: true, force: true });
         }
         const src = read('packaging/linux/check-dolphin-plugin.py');
-        for (const part of ['QPluginLoader', 'PluginsPath', 'inherits("KOverlayIconPlugin")', 'plugin-ok: ', 'plugin-bad: ']) {
+        for (const part of ['QPluginLoader', 'inherits("KOverlayIconPlugin")', 'plugin-ok: ', 'plugin-bad: ']) {
             expect(src).toContain(part);
         }
+    });
+
+    test('the checker finds the plugin the way Dolphin does (#593)', () => {
+        const src = read('packaging/linux/check-dolphin-plugin.py');
+        // QT_PLUGIN_PATH folders first, then Qt's own: not only Qt's built-in plugin folder
+        expect(src).toContain('libraryPaths()');
+        expect(src).not.toContain('QLibraryInfo.path(');
+        expect(src).toContain("plugin-bad: not in any of Qt's plugin folders: ");
+        expect(src).toContain('os._exit(code)');
+    });
+
+    test('verify-release.sh requires the AppImage and checks the login script in the tarball (#593)', () => {
+        const sh = read('packaging/linux/verify-release.sh');
+        expect(sh).toContain('APPIMAGE_FILE="kosidhar-protondrive-$VERSION-linux-x86_64.AppImage"');
+        expect(sh).toContain('for pkg in "$DEB" "$RPM" "$TAR" "$APPIMAGE_FILE" "$PKGBUILD_FILE"; do');
+        expect(sh).toContain('$TAR_DIR/share/protondrive/protondrive-qt-plugins.sh');
+        expect(sh).toContain('are ready to publish');
+        expect(sh).toMatch(/\$APPIMAGE_FILE and \$PKGBUILD_FILE \(with Dolphin's plugin\) are ready to publish/);
+    });
+
+    test("verify-release.sh runs the tarball's install.sh --user in Debian 13 as a user (#593)", () => {
+        const sh = read('packaging/linux/verify-release.sh');
+        for (const part of [
+            'useradd -m',
+            'su ',
+            './install.sh --user',
+            'Dolphin shows them after you log out and back in.',
+            '.config/plasma-workspace/env/protondrive-qt-plugins.sh',
+            '.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            './install.sh --user --uninstall',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        expect(sh).toContain('(tarball --user)');
+    });
+
+    test("verify-release.sh runs the AppImage's AppRun in Debian 13 as a user (#593)", () => {
+        const sh = read('packaging/linux/verify-release.sh');
+        for (const part of [
+            '--appimage-extract',
+            'APPIMAGE=/pkgs/$APPIMAGE_FILE',
+            'squashfs-root/AppRun --version',
+            '(AppImage)',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        // Every checker run keeps its `|| true`, and none is bare
+        expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
+        expect(sh).not.toMatch(/python3 \/check-dolphin-plugin\.py(?! \|\| true)/);
     });
 });

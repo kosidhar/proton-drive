@@ -63,7 +63,8 @@ You have two options on immutable Fedora desktops:
   and reboot. On Plasma 6 (Kinoite, KDE Bazzite), Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
 - **Run the [AppImage](#appimage-any-distribution-nothing-to-install):** no package layering or reboot needed. On first
   run it sets up Dolphin's right-click menu (and the GNOME Files or Nemo extension if `nautilus-python` or `nemo-python`
-  is already installed) plus the Proton Docs and Sheets open handler.
+  is already installed) plus the Proton Docs and Sheets open handler. On Plasma 6 it also adds Dolphin's sync status
+  icons, shown after you log out and back in.
 
 ## Arch Linux and Manjaro
 
@@ -78,19 +79,22 @@ chmod +x kosidhar-protondrive-<version>-linux-x86_64.AppImage
 ./kosidhar-protondrive-<version>-linux-x86_64.AppImage
 ```
 
-Each time it runs, the AppImage sets up, under `~/.local/share` and pointing at where the AppImage is now:
+Each time it runs, the AppImage sets up the following, pointing at where the AppImage is now (all under `~/.local/share`, except the Dolphin status icons):
 - the Proton Docs and Sheets file types and an open handler, so the `.protondoc` and `.protonsheet` files open in
   your browser;
 - the Proton Drive submenu of KDE's Dolphin (keep, free up space, hide, share, sync);
 - on Cinnamon, the Nemo extension (status icons and the same right-click menu), if `nemo-python` is installed;
-- on GNOME, the Files extension (status icons and right-click menu), if `nautilus-python` is installed.
+- on GNOME, the Files extension (status icons and right-click menu), if `nautilus-python` is installed;
+- on KDE Plasma 6, Dolphin's sync status icons: the plugin in `~/.local/lib/qt6/plugins` and a login script in
+  `~/.config/plasma-workspace/env`, unless a package already has them. Dolphin shows them after you log out and back
+  in, and the AppImage says so once.
 
 Files and Nemo only load extensions when they start, so after the first run quit them once (`nautilus -q`,
 `nemo -q`). The status icons need `nautilus-python` or `nemo-python` from your distribution; the AppImage can't
 bring them. If you move the AppImage, the next run points everything at the new place. If you delete it, the Dolphin
-menu disappears and the Files and Nemo extensions do nothing.
+menu disappears, the status icons stop showing too, and the Files and Nemo extensions do nothing.
 
-The AppImage and `./install.sh --user` write the same files under `~/.local/share`. With the tarball's
+The AppImage and `./install.sh --user` write the same files, under `~/.local/share`, `~/.local/lib` and `~/.config`. With the tarball's
 `~/.local/bin/protondrive` present, the AppImage leaves those files alone, so the `--user` install wins. With a
 `.deb` or `.rpm` installed (`/usr/bin/protondrive`), the AppImage removes its own copies the next time it runs, but
 only files that are still identical to the ones inside it, so nothing is shown twice. It never replaces a file it
@@ -106,9 +110,13 @@ rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop
    ~/.local/share/nautilus-python/extensions/kosidhar_protondrive_nautilus.py \
    ~/.local/share/nemo-python/extensions/proton_drive_nemo.py \
    ~/.local/share/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg \
-   ~/.local/share/proton-drive-ubuntu/appimage
+   ~/.local/share/proton-drive-ubuntu/appimage \
+   ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
+   "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
 update-mime-database ~/.local/share/mime
 ```
+
+Dolphin stops showing the status icons after your next log-in.
 
 For online-only files the AppImage needs FUSE 3 (`fuse3`) installed on your system.
 Before deleting the AppImage, turn off
@@ -127,8 +135,9 @@ It installs the app, the service and the Files extension, but not their dependen
 - the Python bindings for Files (`python3-nautilus` or `nautilus-python`), for the status icons and right-click menu;
 - an AppIndicator library (`gir1.2-ayatanaappindicator3-0.1` or `libayatana-appindicator-gtk3`), for the tray icon.
 
-`./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either. Only `--system` adds
-Dolphin's sync status icons. On Plasma 6, Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
+`./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either. Both add
+Dolphin's sync status icons on Plasma 6. After `--system`, Dolphin shows them once every Dolphin window is closed; after
+`--user`, after you log out and back in (the install adds a small Plasma login script that lets Dolphin find the plugin).
 
 ## The first run
 

@@ -7,7 +7,8 @@ HOST_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export PATH="${HERE}/usr/bin:${PATH}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
-# The file managers (#554). Dolphin's menu and the Nemo and Nautilus extensions all point at this
+# The file managers (#554). Dolphin's menu and status icons (#593: its plugin and the Plasma login
+# script that lets Dolphin find it) and the Nemo and Nautilus extensions all point at this
 # AppImage, and are offered once: a packaged or `install.sh --user` install (its `protondrive` on
 # the host) is left alone, and what an earlier run wrote is taken back. What this run writes is
 # listed after the first line of the record `proton-drive-ubuntu/appimage`, and only a listed file
@@ -35,11 +36,12 @@ integrate_file_managers() {
 
   # The record is only a hint: a file is taken back only if it is a path this AppImage writes, with no
   # symlink from the data folder down to it, and its content is still the AppImage's own copy.
-  take_back() { # file, the AppImage's copy
-    q="$1"
-    while [ "$q" != "$data" ] && [ -n "$q" ] && [ "$q" != / ]; do
-      [ -L "$q" ] && return 0
-      q="${q%/*}"
+  take_back() { # file, the AppImage's copy, and the folder where the symlink check stops ($data)
+    tq="$1"
+    stop="${3:-$data}"
+    while [ "$tq" != "$stop" ] && [ -n "$tq" ] && [ "$tq" != / ]; do
+      [ -L "$tq" ] && return 0
+      tq="${tq%/*}"
     done
     if [ -n "$2" ]; then
       [ -f "$1" ] && cmp -s "$2" "$1" && rm -f "$1"
@@ -49,6 +51,13 @@ integrate_file_managers() {
     return 0
   }
 
+  # Dolphin's status icons: the plugin under ~/.local/lib, and the login script that adds that
+  # folder to QT_PLUGIN_PATH (Plasma looks in $XDG_CONFIG_HOME).
+  config="${XDG_CONFIG_HOME:-$HOME/.config}"
+  qp="$HOME/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  qs="$config/plasma-workspace/env/protondrive-qt-plugins.sh"
+  ap="$HERE/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  as="$share/protondrive/protondrive-qt-plugins.sh"
   [ -n "$user_install" ] && return 0
   if [ -n "$system_install" ]; then
     n=nautilus-python/extensions/kosidhar_protondrive_nautilus.py
@@ -59,6 +68,8 @@ integrate_file_managers() {
       [ -f "$e" ] && take_back "$data/icons/hicolor/scalable/emblems/${e##*/}" "$e"
     done
     take_back "$km" ""
+    take_back "$qp" "$ap" "$HOME"
+    take_back "$qs" "$as" "$config"
     [ -L "$rec" ] || rm -f "$rec"
     return 0
   fi
@@ -134,6 +145,38 @@ $1"; }
       [ -f "$e" ] && own_put "$e" "$data/icons/hicolor/scalable/emblems/${e##*/}" 644
     done
   fi
+
+  # Dolphin's status icons, where KDE's libraries are here. A packaged plugin makes ours a stale
+  # copy that would come first on QT_PLUGIN_PATH, so then both are taken back. The record is one
+  # path per line: a newline in either folder's name means none of this.
+  packaged_plugin() {
+    for f in "$host"/usr/lib/*-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
+      "$host"/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
+      "$host"/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so; do
+      [ -e "$f" ] && return 0
+    done
+    return 1
+  }
+  case "$HOME$config" in
+    *'
+'*) ;;
+    *)
+      if has_lib 'libKF6KIOCore.so.6' && [ -f "$ap" ] && [ -f "$as" ]; then
+        if packaged_plugin; then
+          take_back "$qp" "$ap" "$HOME"
+          take_back "$qs" "$as" "$config"
+          mine="$(printf '%s\n' "$mine" | grep -vxF -e "$qp" -e "$qs")"
+        elif own_put "$ap" "$qp" 644; then
+          fresh=1
+          [ -e "$qs" ] && fresh=
+          if own_put "$as" "$qs" 644 && [ -n "$fresh" ] && [ "${KDE_SESSION_VERSION-}" = 6 ] && command -v notify-send >/dev/null; then
+            # In the background: a notification server that isn't up yet must not hold the app's start
+            notify-send --app-name="Proton Drive" -- "Dolphin's sync status icons" "Dolphin shows them after you log out and back in." >/dev/null 2>&1 &
+          fi
+        fi
+      fi
+      ;;
+  esac
 
   # The record: the AppImage, then what we wrote. All or nothing.
   mkdir -p "${rec%/*}" || return 0

@@ -102,6 +102,8 @@ WARNING
 # without repeats. Nothing is printed when there is no Qt 6. Dolphin's status icons plugin goes in the first one.
 qt6_plugin_dirs() {
   local seen="" tool dir
+  # a test hook: a fake root for the host's /usr (same name and meaning as AppRun's)
+  local host="${PROTONDRIVE_HOST_ROOT:-}"
   local -a candidates=()
   for tool in qtpaths6 qtpaths-qt6; do
     command -v "$tool" >/dev/null 2>&1 || continue
@@ -109,7 +111,7 @@ qt6_plugin_dirs() {
     case "$dir" in /*) candidates+=("$dir") ;; esac
   done
   # This machine's own architecture first: with a foreign one's Qt installed too, the glob would sort it ahead
-  candidates+=("/usr/lib/$(uname -m)-linux-gnu/qt6/plugins" /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins)
+  candidates+=("$host/usr/lib/$(uname -m)-linux-gnu/qt6/plugins" "$host"/usr/lib/*-linux-gnu/qt6/plugins "$host/usr/lib64/qt6/plugins" "$host/usr/lib/qt6/plugins")
   for dir in "${candidates[@]}"; do
     [ -d "$dir" ] || continue
     case "
@@ -123,21 +125,47 @@ $dir"
   done
 }
 
-# Dolphin's status icons plugin (#593): system installs only, into Qt's own plugin folder, and only when the tarball or
-# the source tree has it. $1 is where this install found it.
+# Dolphin's status icons plugin (#593). $1 is where this install found the plugin, $2 the login script.
+# --system: into Qt's own plugin folder. --user: into ~/.local/lib/qt6/plugins, and a Plasma login script adds that
+# folder to QT_PLUGIN_PATH. When a package already has the plugin, a user copy would shadow it (the user folder
+# comes first), so it and our login script are taken back instead.
 install_dolphin_plugin() {
-  local src="$1" plugin_dir
+  local src="$1" login="$2" plugin_dir dir installed="" script was_there
   [ -f "$src" ] || return 0
+  plugin_dir="$(qt6_plugin_dirs)"
+  if [ -z "$plugin_dir" ]; then
+    echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
+    echo "    Run this again after installing Dolphin to add them."
+    return 0
+  fi
   if [ "$MODE" = "system" ]; then
-    plugin_dir="$(qt6_plugin_dirs)"
     plugin_dir="${plugin_dir%%$'\n'*}"
-    if [ -n "$plugin_dir" ]; then
-      install -Dm644 "$src" "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
-      echo "    Dolphin's status icons: $plugin_dir/kf6/overlayicon/protondrive_overlay.so"
-    else
-      echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
-      echo "    Run this again after installing Dolphin to add them."
+    install -Dm644 "$src" "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
+    echo "    Dolphin's status icons: $plugin_dir/kf6/overlayicon/protondrive_overlay.so"
+    return 0
+  fi
+  script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
+  while IFS= read -r dir; do
+    if [ -f "$dir/kf6/overlayicon/protondrive_overlay.so" ]; then
+      installed="$dir"
+      break
     fi
+  done <<< "$plugin_dir"
+  if [ -n "$installed" ]; then
+    rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+    if [ "$(head -n 1 "$script" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
+      rm -f "$script"
+    fi
+    echo "    Dolphin's status icons: already installed in $installed/kf6/overlayicon"
+    return 0
+  fi
+  [ -f "$script" ] && was_there=1 || was_there=0
+  install -Dm644 "$src" "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  echo "    Dolphin's status icons: $PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  if ! install -Dm644 "$login" "$script"; then
+    echo "    Couldn't write $script, so Dolphin won't show the status icons"
+  elif [ "$was_there" = 0 ]; then
+    echo "    Dolphin shows them after you log out and back in."
   fi
 }
 
@@ -172,11 +200,20 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py" \
     "$PREFIX/share/kio/servicemenus/protondrive.desktop"
   rm -rf "$PREFIX/share/protondrive"
-  # Dolphin's status icons plugin, from every Qt 6 folder it could have gone to (only --system puts it there)
+  # Dolphin's status icons plugin. --system: from every Qt 6 folder it could have gone to. --user: our own copy and
+  # login script, the script only when it is ours (first line is the marker), then the folders that leaves empty
   if [ "$MODE" = "system" ]; then
     for plugin_dir in $(qt6_plugin_dirs); do
       rm -f "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
     done
+  else
+    rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+    rmdir "$PREFIX/lib/qt6/plugins/kf6/overlayicon" "$PREFIX/lib/qt6/plugins/kf6" "$PREFIX/lib/qt6/plugins" \
+      "$PREFIX/lib/qt6" 2>/dev/null || true
+    login_script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
+    if [ "$(head -n 1 "$login_script" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
+      rm -f "$login_script"
+    fi
   fi
   # The parentheses matter: without them -delete applies to the last name only (#54)
   find "$PREFIX/share/icons/hicolor" \( -name "io.github.kosidhar.ProtonDrive.*" -o -name "protondrive.*" -o -name "protondrive-tray-*" \) \
@@ -232,7 +269,7 @@ if [ -d "$SRC_Root/bin" ]; then
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   [ -f "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" ] && \
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg"
-  install_dolphin_plugin "$SRC_Root/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  install_dolphin_plugin "$SRC_Root/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so" "$SRC_Root/share/protondrive/protondrive-qt-plugins.sh"
 else
   install -Dm755 "$SRC_Root/release/protondrive" "$PREFIX/bin/protondrive"
   install -Dm755 "$SRC_Root/release/protondrive-gui" "$PREFIX/bin/protondrive-gui"
@@ -256,7 +293,7 @@ else
   install -Dm644 "$SRC_Root/assets/mimetypes/LICENSE" "$PREFIX/share/licenses/kosidhar-protondrive/LICENSE.proton-file-icons"
   install -Dm644 "$SRC_Root/assets/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   install -Dm644 "$SRC_Root/assets/mimetypes/application-vnd.proton.sheet.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg"
-  install_dolphin_plugin "$SRC_Root/release/protondrive_overlay.so"
+  install_dolphin_plugin "$SRC_Root/release/protondrive_overlay.so" "$SRC_Root/linux/dolphin/protondrive-qt-plugins.sh"
 fi
 
 cat > "$SYSTEMD_USER_DIR/protondrive.service" <<EOF

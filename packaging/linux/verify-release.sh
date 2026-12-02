@@ -3,7 +3,8 @@
 # containers, `apt install ./…deb`; in Fedora, `dnf install ./…rpm` next to the packages that own the shared folders it
 # puts files in, and check it owns no folder but its own. Then start the daemon, the app and the drive helper. Also
 # checks that no binary needs a glibc newer than 2.35, and that Dolphin's overlay-icon plugin (#593) is in every package
-# where Qt looks for it and that Qt loads it. Run it after package.sh and before publishing (see RELEASING.md).
+# where Qt looks for it and that Qt loads it, also from the tarball's `install.sh --user` and the AppImage's AppRun,
+# which install it for one user with a login script. Run it after package.sh and before publishing (see RELEASING.md).
 #
 # Needs docker. Pulls the official ubuntu:22.04, debian:12, debian:13 and fedora images and, inside them, packages from their
 # archives.
@@ -12,7 +13,8 @@
 #   IMAGES="ubuntu:22.04 ubuntu:24.04"  to check other images for the .deb
 #   RPM_IMAGES="fedora:44 fedora:45"    to check other images for the .rpm
 #   PLUGIN_DEB_IMAGE="debian:14"        to check Dolphin's plugin from the .deb and the tarball in another image (it needs
-#                                       Qt 6.8+ and KDE Frameworks 6, so not Ubuntu 22.04 or Debian 12)
+#                                       Qt 6.8+ and KDE Frameworks 6, so not Ubuntu 22.04 or Debian 12). The tarball's
+#                                       `install.sh --user` and the AppImage run there too, as a user
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,6 +25,7 @@ VERSION="${1:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[
 DEB="kosidhar-protondrive-$VERSION-linux-amd64.deb"
 RPM="kosidhar-protondrive-$VERSION-linux-x86_64.rpm"
 TAR="kosidhar-protondrive-$VERSION-linux-x86_64.tar.gz"
+APPIMAGE_FILE="kosidhar-protondrive-$VERSION-linux-x86_64.AppImage"
 PKGBUILD_FILE="PKGBUILD"
 IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"
 RPM_IMAGES="${RPM_IMAGES:-fedora:latest}"
@@ -31,6 +34,11 @@ TAR_DIR="kosidhar-protondrive-$VERSION-linux-x86_64"
 PLUGIN_TAR_PATH="$TAR_DIR/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
 PLUGIN_DEB_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
 PLUGIN_RPM_PATH=/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
+LOGIN_SCRIPT_TAR_PATH="$TAR_DIR/share/protondrive/protondrive-qt-plugins.sh"
+USER_PLUGIN_REL=.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
+USER_SCRIPT_REL=.config/plasma-workspace/env/protondrive-qt-plugins.sh
+USER_NAME=protonuser
+FIRST_TIME_LINE="Dolphin shows them after you log out and back in."
 SKIP_LINE="Qt 6 isn't installed, so Dolphin's status icons were skipped"
 # The only folders the packages may own, at 0755 (#548): every other folder belongs to the system or another package
 OWN_DIRS="/usr/share/protondrive /usr/share/protondrive/tray /usr/share/licenses/kosidhar-protondrive"
@@ -39,7 +47,7 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is needed to check the release" >&2
   exit 1
 fi
-for pkg in "$DEB" "$RPM" "$TAR" "$PKGBUILD_FILE"; do
+for pkg in "$DEB" "$RPM" "$TAR" "$APPIMAGE_FILE" "$PKGBUILD_FILE"; do
   if [ ! -f "$DIST/$pkg" ]; then
     echo "error: $DIST/$pkg is missing: run packaging/linux/package.sh first" >&2
     exit 1
@@ -179,16 +187,19 @@ else
   failed=1
 fi
 
-# 5. Dolphin's overlay-icon plugin (#593): in the tarball; in the .deb and the .rpm at the one folder Qt looks in, and
-# Qt loads it; and the tarball's `install.sh --system` skips it without Qt, installs it with Qt, and uninstalls it
+# 5. Dolphin's overlay-icon plugin (#593): in the tarball, with the Plasma login script; in the .deb and the .rpm at the
+# one folder Qt looks in, and Qt loads it; the tarball's `install.sh --system` skips it without Qt, installs it with Qt,
+# and uninstalls it; and as a user, the tarball's `install.sh --user` and the AppImage's AppRun install the plugin and the
+# login script, Qt finds the plugin through the script's QT_PLUGIN_PATH, and `--user --uninstall` removes both
 echo "==> $TAR: looking for Dolphin's plugin..."
 # List first: `tar | grep -q` under pipefail fails when grep quits early and tar dies of SIGPIPE. Inside the `if`, a
 # missing or corrupt tarball is a FAIL here, not an abort of the whole script. The checker's own exit is ignored in each
 # container (`|| true`): a plugin-bad must reach the "Qt must load it" message, and only plugin-ok passes.
-if tar_listing="$(tar -tzf "$DIST/$TAR")" && grep -Fqx "$PLUGIN_TAR_PATH" <<<"$tar_listing"; then
-  echo "PASS tarball: has $PLUGIN_TAR_PATH"
+if tar_listing="$(tar -tzf "$DIST/$TAR")" && grep -Fqx "$PLUGIN_TAR_PATH" <<<"$tar_listing" \
+  && grep -Fqx "$LOGIN_SCRIPT_TAR_PATH" <<<"$tar_listing"; then
+  echo "PASS tarball: has $PLUGIN_TAR_PATH and $LOGIN_SCRIPT_TAR_PATH"
 else
-  echo "FAIL tarball: $TAR can't be listed or $PLUGIN_TAR_PATH is missing"
+  echo "FAIL tarball: $TAR can't be listed, or $PLUGIN_TAR_PATH or $LOGIN_SCRIPT_TAR_PATH is missing"
   failed=1
 fi
 
@@ -262,9 +273,95 @@ for image in $RPM_IMAGES; do
   printf '%s\n' "$out" | sed 's/^/    /'
 done
 
-if [ "$failed" = 0 ]; then
-  echo "==> $DEB, $RPM, $TAR and $PKGBUILD_FILE (with Dolphin's plugin) are ready to publish"
+# The two user installs run as a non-root user with its own home (`useradd -m`, `su -c`: util-linux su sets HOME), since
+# /pkgs is read-only and a user install writes to ~/.local and ~/.config. The user's part is one script, handed to the
+# container in an environment variable, so it needs no quoting inside the container's own `bash -c`. After the login
+# script runs, QT_PLUGIN_PATH holds ~/.local/lib/qt6/plugins, and the checker must find the plugin there: there is no
+# system copy in these containers.
+USER_PLUGIN_EXPECTED="/home/$USER_NAME/$USER_PLUGIN_REL"
+TAR_USER_SCRIPT='
+set -u
+cd "$HOME" || exit 1
+tar -xzf "/pkgs/$TAR" -C "$HOME" || { echo "extracting the tarball failed"; exit 1; }
+cd "$HOME/$TAR_DIR" || exit 1
+if ./install.sh --user >"$HOME/install.log" 2>&1; then echo "install: exit 0"; else echo "install: exit $?"; fi
+sed "s/^/install-out: /" "$HOME/install.log"
+for f in "$HOME/$USER_PLUGIN_REL" "$HOME/$USER_SCRIPT_REL"; do
+  if [ -f "$f" ]; then echo "installed: $f"; else echo "not-installed: $f"; fi
+done
+if [ -f "$HOME/$USER_SCRIPT_REL" ]; then . "$HOME/$USER_SCRIPT_REL"; fi
+python3 /check-dolphin-plugin.py || true
+if ./install.sh --user --uninstall >"$HOME/uninstall.log" 2>&1; then echo "uninstall: exit 0"; else echo "uninstall: exit $?"; fi
+for f in "$HOME/$USER_PLUGIN_REL" "$HOME/$USER_SCRIPT_REL"; do
+  if [ -e "$f" ]; then echo "left-behind: $f"; else echo "removed: $f"; fi
+done
+'
+APPIMAGE_USER_SCRIPT='
+set -u
+cd "$HOME" || exit 1
+"/pkgs/$APPIMAGE_FILE" --appimage-extract >"$HOME/extract.log" 2>&1 || { tail -5 "$HOME/extract.log"; echo "extracting the AppImage failed"; exit 1; }
+APPIMAGE=/pkgs/$APPIMAGE_FILE sh squashfs-root/AppRun --version 2>&1 | head -1 | sed "s/^/app: /"
+for f in "$HOME/$USER_PLUGIN_REL" "$HOME/$USER_SCRIPT_REL"; do
+  if [ -f "$f" ]; then echo "installed: $f"; else echo "not-installed: $f"; fi
+done
+if [ -f "$HOME/$USER_SCRIPT_REL" ]; then . "$HOME/$USER_SCRIPT_REL"; fi
+python3 /check-dolphin-plugin.py || true
+'
+
+# $1: the user's script. Prints the container's output (its exit status is the user script's).
+run_as_user() {
+  docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" \
+    -e DEBIAN_FRONTEND=noninteractive -e USER_SCRIPT="$1" -e TAR="$TAR" -e TAR_DIR="$TAR_DIR" -e APPIMAGE_FILE="$APPIMAGE_FILE" \
+    -e USER_PLUGIN_REL="$USER_PLUGIN_REL" -e USER_SCRIPT_REL="$USER_SCRIPT_REL" -e USER_NAME="$USER_NAME" \
+    "$PLUGIN_DEB_IMAGE" bash -c '
+    set -u
+    apt-get update -qq >/dev/null 2>&1 || { echo "apt-get update failed"; exit 1; }
+    apt-get install -y -qq python3-pyqt6 libkf6kiocore6 >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
+    useradd -m -s /bin/bash "$USER_NAME" || { echo "useradd failed"; exit 1; }
+    su "$USER_NAME" -c "$USER_SCRIPT"
+  ' 2>&1
+}
+
+echo "==> $PLUGIN_DEB_IMAGE: running the tarball's install.sh --user as a user (tarball --user)..."
+if out="$(run_as_user "$TAR_USER_SCRIPT")"; then
+  if grep -qx "install: exit 0" <<<"$out" && grep -Fq "    $FIRST_TIME_LINE" <<<"$out" \
+    && grep -qx "installed: $USER_PLUGIN_EXPECTED" <<<"$out" \
+    && grep -qx "installed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out" \
+    && grep -qx "plugin-ok: $USER_PLUGIN_EXPECTED" <<<"$out" \
+    && grep -qx "uninstall: exit 0" <<<"$out" \
+    && grep -qx "removed: $USER_PLUGIN_EXPECTED" <<<"$out" \
+    && grep -qx "removed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out"; then
+    echo "PASS $PLUGIN_DEB_IMAGE (tarball --user): install.sh --user installs Dolphin's plugin and the login script, Qt loads the plugin from $USER_PLUGIN_EXPECTED, and --user --uninstall removes both"
+  else
+    echo "FAIL $PLUGIN_DEB_IMAGE (tarball --user): install.sh --user must install the plugin and the login script and say \"$FIRST_TIME_LINE\", Qt must load the plugin from $USER_PLUGIN_EXPECTED once the script has run, and --user --uninstall must remove both:"
+    failed=1
+  fi
 else
-  echo "==> do not publish $DEB, $RPM, $TAR or $PKGBUILD_FILE: see the failures above" >&2
+  echo "FAIL $PLUGIN_DEB_IMAGE (tarball --user): running the tarball's installer as a user failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+echo "==> $PLUGIN_DEB_IMAGE: running the AppImage's AppRun as a user (AppImage)..."
+if out="$(run_as_user "$APPIMAGE_USER_SCRIPT")"; then
+  if grep -qx "app: protondrive-gui $VERSION" <<<"$out" \
+    && grep -qx "installed: $USER_PLUGIN_EXPECTED" <<<"$out" \
+    && grep -qx "installed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out" \
+    && grep -qx "plugin-ok: $USER_PLUGIN_EXPECTED" <<<"$out"; then
+    echo "PASS $PLUGIN_DEB_IMAGE (AppImage): AppRun starts, writes Dolphin's plugin and the login script, and Qt loads the plugin from $USER_PLUGIN_EXPECTED"
+  else
+    echo "FAIL $PLUGIN_DEB_IMAGE (AppImage): AppRun must start, write the plugin and the login script, and Qt must load the plugin from $USER_PLUGIN_EXPECTED once the script has run:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_DEB_IMAGE (AppImage): running the AppImage as a user failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+if [ "$failed" = 0 ]; then
+  echo "==> $DEB, $RPM, $TAR, $APPIMAGE_FILE and $PKGBUILD_FILE (with Dolphin's plugin) are ready to publish"
+else
+  echo "==> do not publish $DEB, $RPM, $TAR, $APPIMAGE_FILE or $PKGBUILD_FILE: see the failures above" >&2
 fi
 exit "$failed"

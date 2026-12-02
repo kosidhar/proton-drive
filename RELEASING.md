@@ -60,6 +60,10 @@ The repo's general rules in `CLAUDE.md` apply too.
    - It checks Dolphin's status icons plugin: the tarball lists it; the `.deb` in Debian 13 and the `.rpm` in Fedora
      install it in Qt's plugin folder, and `QPluginLoader` loads it; and the tarball's `install.sh --system` in Debian
      13 skips it without Qt, installs it with Qt, and `--uninstall` removes it.
+   - It also runs the tarball's `install.sh --user` and the AppImage's `AppRun` in Debian 13 as a normal user. Each
+     installs the plugin in `~/.local/lib/qt6/plugins` and the Plasma login script in
+     `~/.config/plasma-workspace/env`; Qt loads the plugin through the script's `QT_PLUGIN_PATH`; and `install.sh --user
+     --uninstall` removes both. The release needs the `.AppImage` in `dist/release/` too.
    - It must end with `are ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
 6. **Checksums,** for this version's files only: `dist/release/` also keeps older builds.
    ```bash
