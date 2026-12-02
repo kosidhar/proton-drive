@@ -22,7 +22,7 @@ describe('the release process is written down for every agent (#510)', () => {
             'bun run set-version X.Y.Z',
             'packaging/linux/package.sh',
             'packaging/linux/verify-release.sh',
-            'sha256sum kosidhar-protondrive-X.Y.Z-*',
+            'packaging/linux/sign-release.sh',
             'gh release create vX.Y.Z --latest --title "vX.Y.Z"',
             'Not made by or affiliated with Proton AG',
         ]) {
@@ -34,6 +34,28 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(doc).toContain('RUST_VERSION');
         // Full releases, so the newest is Latest in the sidebar (#596)
         expect(doc).not.toContain('--prerelease');
+        // Signed releases (#523): build, sign, verify, publish, with the signature and the key on the release
+        const at = (s: string) => doc.indexOf(s);
+        expect(at('packaging/linux/package.sh')).toBeLessThan(at('packaging/linux/sign-release.sh'));
+        expect(at('packaging/linux/sign-release.sh')).toBeLessThan(at('packaging/linux/verify-release.sh'));
+        expect(at('packaging/linux/verify-release.sh')).toBeLessThan(at('gh release create'));
+        const publish = doc.slice(at('gh release create'), doc.indexOf('```', at('gh release create')));
+        expect(publish).toContain('SHA256SUMS.asc');
+        expect(publish).toContain('kosidhar-protondrive-release-key.asc');
+        expect(doc).toContain('**Never** pass `--unsigned` for a release');
+        expect(doc).not.toContain('sha256sum kosidhar-protondrive-X.Y.Z-*');
+        // Signing needs rpm and the owner's key, said before the steps start (#523)
+        const before = doc.slice(0, at('## Steps'));
+        expect(before).toContain('sudo apt install rpm');
+        expect(before).toContain('gpg --list-secret-keys');
+    });
+
+    test("CLAUDE.md's short version of the release signs before checking, and never checks --unsigned (#523)", () => {
+        const releasing = read('CLAUDE.md').split('## Releasing')[1]!.split('\n## ')[0]!;
+        const at = (s: string) => releasing.indexOf(s);
+        expect(at('packaging/linux/sign-release.sh')).toBeGreaterThan(at('packaging/linux/package.sh'));
+        expect(at('packaging/linux/sign-release.sh')).toBeLessThan(at('packaging/linux/verify-release.sh'));
+        expect(releasing).toContain('never with `--unsigned`');
     });
 
     test('CLAUDE.md points to RELEASING.md and says how to install on the owner\'s laptop, backup first', () => {
@@ -354,5 +376,32 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
                 expect(src).toContain(part);
             }
         });
+    });
+});
+
+describe('the release check checks signatures (#523)', () => {
+    const sh = read('packaging/linux/verify-release.sh');
+
+    test('it sources release-key.sh and takes --unsigned next to the version', () => {
+        expect(sh).toMatch(/^\. "\$HERE\/release-key\.sh"$/m);
+        expect(sh).toMatch(/^# Usage: packaging\/linux\/verify-release\.sh \[--unsigned\] \[version\]/m);
+        expect(sh).toMatch(/^\s*--unsigned\) UNSIGNED=1 ;;$/m);
+    });
+
+    test('it checks the signatures unless --unsigned', () => {
+        expect(sh).toContain('"$HERE/check-signatures.sh" "$DIST" "$VERSION" || failed=1');
+        expect(sh).toMatch(/echo "SKIP signature: /);
+    });
+
+    test("Fedora's rpm checks the .rpm's signature with the release key", () => {
+        expect(sh).toContain('dst=/release-key.asc,readonly');
+        expect(sh).toContain('rpm --import /release-key.asc');
+        expect(sh).toContain('rpm -K "/pkgs/$RPM"');
+        expect(sh).toContain('"rpm-K: /pkgs/$RPM: digests signatures OK"');
+    });
+
+    test('an unsigned run ends with a warning, a signed one with ready to publish', () => {
+        expect(sh).toContain("checked, but unsigned: don't publish");
+        expect(sh).toContain('are ready to publish');
     });
 });

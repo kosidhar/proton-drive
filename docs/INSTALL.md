@@ -8,8 +8,31 @@
 - For online-only files (the virtual drive): FUSE 3. The `.deb`, `.rpm` and Arch packages install it.
 
 Download the package for your system from the [releases page](https://github.com/kosidhar/proton-drive-linux/releases).
-Every release lists its files' SHA-256 checksums in `SHA256SUMS`: `sha256sum -c SHA256SUMS --ignore-missing` checks
-yours.
+[Check your download](#check-your-download) before you install it.
+
+## Check your download
+
+Every release lists its files' SHA-256 checksums in `SHA256SUMS`. From v0.1.4 on, `SHA256SUMS.asc` is a signature over
+that list, made with the project's release key, so you can check that your file is the one this project published. The
+key is `kosidhar-protondrive-release-key.asc`, on every release and in the repository (`packaging/linux/`). Its
+fingerprint is:
+
+```
+59BA 0BB7 EB1B D663 2452  ED71 610B DB61 48EE 6FA2
+```
+
+Download `SHA256SUMS`, `SHA256SUMS.asc` and the key next to your file, then, from that folder:
+
+```bash
+gpg --import kosidhar-protondrive-release-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+`gpg --verify` must say `Good signature from "kosidhar-protondrive release signing"`, and the primary key fingerprint
+it shows must be the one above. It also warns that the key isn't certified with a trusted signature: that's expected,
+and the fingerprint is what you check. Then `sha256sum` must say `OK` for your file. Releases before v0.1.4 have only
+`SHA256SUMS`.
 
 ## Debian, Ubuntu, Mint and Pop!_OS (`.deb`)
 
@@ -35,7 +58,11 @@ To update, install the new version's `.deb` the same way.
 
 ## Fedora (`.rpm`)
 
+From v0.1.4 on, the `.rpm` is signed with the release key too. Import the key once (see
+[Check your download](#check-your-download)), so `rpm -K` and `rpm -i` can check the package's signature:
+
 ```bash
+sudo rpm --import kosidhar-protondrive-release-key.asc
 sudo dnf install ./kosidhar-protondrive-<version>-linux-x86_64.rpm
 ```
 
@@ -50,7 +77,7 @@ The `.rpm` is built and checked less often than the `.deb`. Please report anythi
 
 ## Fedora Atomic (Silverblue, Kinoite, Bazzite)
 
-You have two options on immutable Fedora desktops:
+You have two options on immutable Fedora desktops. Either way, [check your download](#check-your-download) first.
 
 - **Layer the `.rpm` with `rpm-ostree`:**
   ```bash

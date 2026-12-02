@@ -7,6 +7,9 @@ The repo's general rules in `CLAUDE.md` apply too.
 
 - **Docker** is installed and running. The release binaries are built in an Ubuntu 22.04 container.
 - **Tools:** `bun`, `cargo` and an authenticated `gh` are available.
+- **Signing (#523):** `rpm` is installed, for `rpmsign` (`sudo apt install rpm`), and the release key is in the owner's
+  keyring (`gpg --list-secret-keys 59BA0BB7EB1BD6632452ED71610BDB6148EE6FA2`). Only the owner can sign, since gpg asks
+  for the key's passphrase.
 - **Starting point:** you're on a clean, up-to-date `main` (`git status` is clean, `git pull` done).
 - **Checks:** every check in `CLAUDE.md` passes on `main`.
 - **Version number:** pick it with semantic versioning. While it's `0.x`, new features bump the middle number
@@ -48,10 +51,23 @@ The repo's general rules in `CLAUDE.md` apply too.
    - The first run builds the container image, which takes several minutes; later runs take seconds.
    - It also builds Dolphin's status icons plugin in a pinned Debian 13 image (`build-dolphin-plugin.sh`), and tests it
      there before copying it out.
-5. **Check the packages as a user installs them.**
+5. **Sign the release** with the release key (#523). Only the owner can: gpg asks for the key's passphrase in its own
+   prompt. `rpmsign` comes with `rpm` (`sudo apt install rpm`).
+   ```bash
+   packaging/linux/sign-release.sh
+   ```
+   It signs the `.rpm`, then writes `SHA256SUMS` for this version's files only (`dist/release/` also keeps older builds)
+   and signs it into `SHA256SUMS.asc`, and copies `kosidhar-protondrive-release-key.asc` next to them. Signing changes
+   the `.rpm`, so sign again after any rebuild.
+6. **Check the packages as a user installs them.**
    ```bash
    packaging/linux/verify-release.sh
    ```
+   - It first checks the signatures: `SHA256SUMS.asc` must be the release key's signature over `SHA256SUMS`, which must
+     list exactly this version's files with matching checksums, and the release must carry the repository's key file.
+     In Fedora, with the key imported, `rpm -K` must accept the `.rpm`.
+   - **Never** pass `--unsigned` for a release. It skips the signature checks, for development builds, and ends with
+     `checked, but unsigned: don't publish`.
    - It installs the `.deb` with `apt` in clean Ubuntu 22.04 and Debian 12 containers, and the `.rpm` with `dnf` in
      Fedora next to the packages that own the shared icon and MIME folders (checking it owns only its own folders and
      that its RPM header and 32-bit CPIO payload modes are clean for `rpm-ostree`), starts the daemon, the app and the
@@ -69,17 +85,13 @@ The repo's general rules in `CLAUDE.md` apply too.
      `install.sh --user` and the AppImage put it in `~/.local/lib/qt5/plugins`, where Qt 5 loads it through the login
      script. The binaries' glibc check covers it too.
    - It must end with `are ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
-6. **Checksums,** for this version's files only: `dist/release/` also keeps older builds.
-   ```bash
-   cd dist/release && sha256sum kosidhar-protondrive-X.Y.Z-* PKGBUILD > SHA256SUMS
-   ```
 7. **Publish** as a full GitHub release, marked Latest, so the repository's sidebar shows it ("vX.Y.Z · Latest"). A
    pre-release is never Latest, and the sidebar would keep showing the previous one (#596).
    ```bash
    gh release create vX.Y.Z --latest --title "vX.Y.Z" --notes-file notes.md \
      kosidhar-protondrive-X.Y.Z-linux-amd64.deb kosidhar-protondrive-X.Y.Z-linux-x86_64.rpm \
      kosidhar-protondrive-X.Y.Z-linux-x86_64.AppImage kosidhar-protondrive-X.Y.Z-linux-x86_64.tar.gz \
-     PKGBUILD SHA256SUMS
+     PKGBUILD SHA256SUMS SHA256SUMS.asc kosidhar-protondrive-release-key.asc
    ```
    The release notes:
    - start with the notice: *Not made by or affiliated with Proton AG. Proton Drive is a trademark of Proton AG. This

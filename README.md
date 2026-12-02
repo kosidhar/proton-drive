@@ -75,6 +75,10 @@ AppImage only adds the Files and Nemo extensions when `nautilus-python` or `nemo
 
 The install guide also covers each package in detail, and how to uninstall safely.
 
+**Verify your download.** From v0.1.4 on, each release has `SHA256SUMS.asc`, a signature over its checksums made with
+the project's release key, fingerprint `59BA 0BB7 EB1B D663 2452  ED71 610B DB61 48EE 6FA2`. [docs/INSTALL.md](docs/INSTALL.md#check-your-download) says
+how to check it.
+
 ## Works best with
 
 | Desktop | What you get |

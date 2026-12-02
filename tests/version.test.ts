@@ -78,8 +78,9 @@ describe('one version for the whole app', () => {
         expect(verifySh).toContain('PKGBUILD');
         expect(verifySh).toContain('aarch64');
 
+        // SHA256SUMS, now written and signed by sign-release.sh (#523), covers the PKGBUILD
+        expect(read(ROOT, 'packaging/linux/sign-release.sh')).toMatch(/^FILES=\([^)]*\bPKGBUILD\)$/m);
         const releasing = read(ROOT, 'RELEASING.md');
-        expect(releasing).toMatch(/sha256sum[^\n]*PKGBUILD/);
         expect(releasing).toMatch(/gh release create[\s\S]*?PKGBUILD/);
 
         const install = read(ROOT, 'docs/INSTALL.md');
