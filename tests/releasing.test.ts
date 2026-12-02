@@ -58,6 +58,8 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(Bun.spawnSync(['bash', '-n', file]).exitCode).toBe(0);
         const sh = readFileSync(file, 'utf8');
         expect(sh).toContain('IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"');
+        // Under pipefail, `tar -t | grep -q` fails when grep quits early and tar dies of SIGPIPE
+        expect(sh).not.toMatch(/tar -tzf[^\n]*\|\s*grep -\w*q/);
         expect(sh).toContain('apt-get install -y -qq /pkgs/$DEB');
         for (const program of ['protondrive --version', 'protondrive-gui --version', 'protondrive-vfs']) {
             expect(sh).toContain(program);

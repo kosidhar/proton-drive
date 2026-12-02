@@ -182,7 +182,9 @@ fi
 # 5. Dolphin's overlay-icon plugin (#593): in the tarball; in the .deb and the .rpm at the one folder Qt looks in, and
 # Qt loads it; and the tarball's `install.sh --system` skips it without Qt, installs it with Qt, and uninstalls it
 echo "==> $TAR: looking for Dolphin's plugin..."
-if tar -tzf "$DIST/$TAR" | grep -Fqx "$PLUGIN_TAR_PATH"; then
+# List first: `tar | grep -q` under pipefail fails when grep quits early and tar dies of SIGPIPE
+tar_listing="$(tar -tzf "$DIST/$TAR")"
+if grep -Fqx "$PLUGIN_TAR_PATH" <<<"$tar_listing"; then
   echo "PASS tarball: has $PLUGIN_TAR_PATH"
 else
   echo "FAIL tarball: $PLUGIN_TAR_PATH is missing"
