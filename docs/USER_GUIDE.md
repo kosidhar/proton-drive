@@ -54,8 +54,8 @@ syncs: changes made through the link aren't uploaded.
 | Warning | An error or a conflict: the app's Home says what to do |
 | Lock | A Proton Docs or Sheets file, which is read-only |
 
-The icons update by themselves within a couple of seconds. They appear in GNOME Files and Cinnamon's Nemo. KDE's
-Dolphin has no status icons (they need a compiled KDE plugin), but it has the right-click menu below: see the
+The icons update by themselves within a couple of seconds. They appear in GNOME Files, Cinnamon's Nemo and, on Plasma 6,
+Dolphin, which also has the right-click menu below: see the
 [README](../README.md#works-best-with).
 
 **After installing or upgrading,** restart Files once (`nautilus -q`) so it loads the new extension.

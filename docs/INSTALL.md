@@ -83,12 +83,15 @@ Each time it runs, the AppImage sets up, under `~/.local/share` and pointing at 
   your browser;
 - the Proton Drive submenu of KDE's Dolphin (keep, free up space, hide, share, sync);
 - on Cinnamon, the Nemo extension (status icons and the same right-click menu), if `nemo-python` is installed;
-- on GNOME, the Files extension (status icons and right-click menu), if `nautilus-python` is installed.
+- on GNOME, the Files extension (status icons and right-click menu), if `nautilus-python` is installed;
+- on KDE Plasma 6, Dolphin's sync status icons: the plugin in `~/.local/lib/qt6/plugins` and a login script in
+  `~/.config/plasma-workspace/env`, unless a package already has them. Dolphin shows them after you log out and back
+  in, and the AppImage says so once.
 
 Files and Nemo only load extensions when they start, so after the first run quit them once (`nautilus -q`,
 `nemo -q`). The status icons need `nautilus-python` or `nemo-python` from your distribution; the AppImage can't
 bring them. If you move the AppImage, the next run points everything at the new place. If you delete it, the Dolphin
-menu disappears and the Files and Nemo extensions do nothing.
+menu disappears, the status icons stop showing too, and the Files and Nemo extensions do nothing.
 
 The AppImage and `./install.sh --user` write the same files under `~/.local/share`. With the tarball's
 `~/.local/bin/protondrive` present, the AppImage leaves those files alone, so the `--user` install wins. With a

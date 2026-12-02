@@ -22,6 +22,9 @@ const APP_ID = 'io.github.kosidhar.ProtonDrive';
 const KIO = 'kio/servicemenus/protondrive.desktop';
 const NAUTILUS = 'nautilus-python/extensions/kosidhar_protondrive_nautilus.py';
 const NEMO = 'nemo-python/extensions/proton_drive_nemo.py';
+const PLUGIN_DIR = 'qt6/plugins/kf6/overlayicon';
+const PLUGIN = 'protondrive_overlay.so';
+const QT_SCRIPT = 'protondrive-qt-plugins.sh';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -103,6 +106,16 @@ function fakeAppDir(): Env {
             path.join(share, 'icons/hicolor/scalable/emblems', e),
         );
     }
+    // Dolphin's status icons: the plugin and the Plasma login script, as the stage carries them
+    mkdirSync(path.join(appDir, 'usr/lib', PLUGIN_DIR), { recursive: true });
+    writeFileSync(path.join(appDir, 'usr/lib', PLUGIN_DIR, PLUGIN), 'fake plugin\n');
+    mkdirSync(path.join(share, 'protondrive'), { recursive: true });
+    copyFileSync(
+        path.join(ROOT, `linux/dolphin/${QT_SCRIPT}`),
+        path.join(share, 'protondrive', QT_SCRIPT),
+    );
+    // AppRun puts usr/bin first on PATH, so no test can send a real notification
+    stub(path.join(bin, 'notify-send'), `echo "notify:$*" >> "${calls}"`);
     copyFileSync(APPRUN, path.join(appDir, 'AppRun'));
     chmodSync(path.join(appDir, 'AppRun'), 0o755);
     const home = path.join(root, 'home');
@@ -161,8 +174,17 @@ function withBindings(env: Env, ...which: ('nautilus' | 'nemo')[]): void {
         writeFileSync(path.join(dir, `lib${w}-python.so`), '');
     }
 }
+/** Pretends the host has KDE's KIO library, which is what tells the AppImage that Dolphin is here. */
+function withKf6(env: Env): void {
+    const dir = path.join(env.host, 'usr/lib/x86_64-linux-gnu');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'libKF6KIOCore.so.6'), '');
+}
 /** Pretends a package or `install.sh --user` is installed. */
-function withPackage(env: Env, how: 'bin' | 'userbin' | 'kio' | 'nautilus' | 'nemo'): void {
+function withPackage(
+    env: Env,
+    how: 'bin' | 'userbin' | 'kio' | 'nautilus' | 'nemo' | 'qt-deb' | 'qt-lib64' | 'qt-lib',
+): void {
     const put = (f: string) => {
         mkdirSync(path.dirname(f), { recursive: true });
         writeFileSync(f, 'package\n', { mode: 0o755 });
@@ -172,7 +194,18 @@ function withPackage(env: Env, how: 'bin' | 'userbin' | 'kio' | 'nautilus' | 'ne
     if (how === 'kio') put(path.join(env.sys, KIO));
     if (how === 'nautilus') put(path.join(env.sys, NAUTILUS));
     if (how === 'nemo') put(path.join(env.sys, NEMO));
+    if (how === 'qt-deb') put(path.join(env.host, 'usr/lib/x86_64-linux-gnu', PLUGIN_DIR, PLUGIN));
+    if (how === 'qt-lib64') put(path.join(env.host, 'usr/lib64', PLUGIN_DIR, PLUGIN));
+    if (how === 'qt-lib') put(path.join(env.host, 'usr/lib', PLUGIN_DIR, PLUGIN));
 }
+const pluginPath = (env: Env) => path.join(env.home, '.local/lib', PLUGIN_DIR, PLUGIN);
+const scriptPath = (env: Env, config?: string) =>
+    path.join(config ?? path.join(env.home, '.config'), 'plasma-workspace/env', QT_SCRIPT);
+const staged = (env: Env, rel: string) => readFileSync(path.join(env.appDir, 'usr', rel));
+const NOTIFY =
+    `notify:--app-name=Proton Drive -- Dolphin's sync status icons ` +
+    'Dolphin shows them after you log out and back in.';
+const notifyLines = (env: Env) => callLines(env).filter((l) => l.startsWith('notify:'));
 const callLines = (env: Env) =>
     existsSync(env.calls) ? readFileSync(env.calls, 'utf8').trim().split('\n') : [];
 
@@ -402,12 +435,15 @@ describe('AppImage AppRun', () => {
         test(`(k) with the packaged binary present (${how}) nothing of the file managers is written`, () => {
             const env = fakeAppDir();
             withBindings(env, 'nautilus', 'nemo');
+            withKf6(env);
             withPackage(env, how);
             const r = run(env, ['open-doc', 'x'], { APPIMAGE: appImage() });
             expect(r.out).toBe('cli:open-doc x');
             expect(existsSync(kioPath(env))).toBe(false);
             expect(existsSync(extPath(env, NAUTILUS))).toBe(false);
             expect(existsSync(extPath(env, NEMO))).toBe(false);
+            expect(existsSync(pluginPath(env))).toBe(false);
+            expect(existsSync(scriptPath(env))).toBe(false);
             expect(existsSync(recordPath(env))).toBe(false);
             // the Docs and Sheets handler is still registered
             expect(existsSync(desktopPath(env))).toBe(true);
@@ -508,6 +544,160 @@ describe('AppImage AppRun', () => {
         withPackage(env, 'bin');
         run(env, [], { APPIMAGE: ai });
         expect(readFileSync(extPath(env, NEMO), 'utf8')).toBe("# somebody else's\n");
+    });
+
+    test('(s) Dolphin\'s status icons: the plugin and the login script, once, with one notification', () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(pluginPath(env))).toEqual(staged(env, `lib/${PLUGIN_DIR}/${PLUGIN}`));
+        expect(statSync(pluginPath(env)).mode & 0o777).toBe(0o644);
+        expect(readFileSync(scriptPath(env))).toEqual(staged(env, `share/protondrive/${QT_SCRIPT}`));
+        const lines = readFileSync(recordPath(env), 'utf8').trim().split('\n');
+        expect(lines).toContain(pluginPath(env));
+        expect(lines).toContain(scriptPath(env));
+        expect(notifyLines(env)).toEqual([NOTIFY]);
+
+        const record = readFileSync(recordPath(env), 'utf8');
+        const plugin = readFileSync(pluginPath(env));
+        run(env, [], { APPIMAGE: ai });
+        expect(notifyLines(env)).toEqual([NOTIFY]);
+        expect(readFileSync(recordPath(env), 'utf8')).toBe(record);
+        expect(readFileSync(pluginPath(env))).toEqual(plugin);
+        expect(readFileSync(scriptPath(env))).toEqual(staged(env, `share/protondrive/${QT_SCRIPT}`));
+    });
+
+    test('(s) the login script goes under XDG_CONFIG_HOME when it is set', () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        const config = path.join(tmp(), 'cfg');
+        run(env, [], { APPIMAGE: appImage(), XDG_CONFIG_HOME: config });
+        expect(existsSync(scriptPath(env, config))).toBe(true);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        expect(readFileSync(recordPath(env), 'utf8')).toContain(scriptPath(env, config));
+        expect(notifyLines(env)).toEqual([NOTIFY]);
+    });
+
+    test('(s2) without KF6 neither file is written and nothing is announced', () => {
+        const env = fakeAppDir();
+        run(env, [], { APPIMAGE: appImage() });
+        expect(existsSync(pluginPath(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        expect(notifyLines(env)).toEqual([]);
+    });
+
+    for (const how of ['qt-deb', 'qt-lib64', 'qt-lib'] as const) {
+        test(`(s3) a package's plugin (${how}) means nothing is written on a fresh home`, () => {
+            const env = fakeAppDir();
+            withKf6(env);
+            withPackage(env, how);
+            run(env, [], { APPIMAGE: appImage() });
+            expect(existsSync(pluginPath(env))).toBe(false);
+            expect(existsSync(scriptPath(env))).toBe(false);
+            expect(notifyLines(env)).toEqual([]);
+        });
+
+        test(`(s3) a package's plugin (${how}) after an earlier run takes ours back`, () => {
+            const env = fakeAppDir();
+            withKf6(env);
+            const ai = appImage();
+            run(env, [], { APPIMAGE: ai });
+            expect(existsSync(pluginPath(env))).toBe(true);
+            withPackage(env, how);
+            run(env, [], { APPIMAGE: ai });
+            expect(existsSync(pluginPath(env))).toBe(false);
+            expect(existsSync(scriptPath(env))).toBe(false);
+            const record = readFileSync(recordPath(env), 'utf8');
+            expect(record).not.toContain(PLUGIN);
+            expect(record).not.toContain(QT_SCRIPT);
+            expect(notifyLines(env)).toEqual([NOTIFY]);
+        });
+    }
+
+    test('(s4) a system package takes both back, but keeps an edited script and never follows a symlink', () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        withPackage(env, 'bin');
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        expect(existsSync(recordPath(env))).toBe(false);
+
+        const edited = fakeAppDir();
+        withKf6(edited);
+        run(edited, [], { APPIMAGE: ai });
+        writeFileSync(scriptPath(edited), '# my own edit\n');
+        withPackage(edited, 'bin');
+        run(edited, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath(edited))).toBe(false);
+        expect(readFileSync(scriptPath(edited), 'utf8')).toBe('# my own edit\n');
+
+        const linked = fakeAppDir();
+        withKf6(linked);
+        run(linked, [], { APPIMAGE: ai });
+        const real = path.join(tmp(), 'elsewhere');
+        mkdirSync(real);
+        copyFileSync(pluginPath(linked), path.join(real, PLUGIN));
+        rmSync(path.join(linked.home, '.local/lib/qt6'), { recursive: true });
+        symlinkSync(real, path.join(linked.home, '.local/lib/qt6'));
+        withPackage(linked, 'bin');
+        run(linked, [], { APPIMAGE: ai });
+        expect(existsSync(path.join(real, PLUGIN))).toBe(true);
+    });
+
+    test('(s5) a --user install is left alone: nothing written, nothing announced, copies kept', () => {
+        const fresh = fakeAppDir();
+        withKf6(fresh);
+        withPackage(fresh, 'userbin');
+        run(fresh, [], { APPIMAGE: appImage() });
+        expect(existsSync(pluginPath(fresh))).toBe(false);
+        expect(existsSync(scriptPath(fresh))).toBe(false);
+        expect(notifyLines(fresh)).toEqual([]);
+
+        const env = fakeAppDir();
+        withKf6(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        withPackage(env, 'userbin');
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(pluginPath(env))).toEqual(staged(env, `lib/${PLUGIN_DIR}/${PLUGIN}`));
+        expect(existsSync(scriptPath(env))).toBe(true);
+        expect(notifyLines(env)).toEqual([NOTIFY]);
+    });
+
+    test('(s6) a plasma-workspace/env that is a file still starts the app, with no notification', () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        mkdirSync(path.join(env.home, '.config/plasma-workspace'), { recursive: true });
+        writeFileSync(path.join(env.home, '.config/plasma-workspace/env'), 'not a folder\n');
+        const r = run(env, ['x'], { APPIMAGE: appImage() });
+        expect(r.code).toBe(0);
+        expect(r.out).toBe('cli:x');
+        expect(notifyLines(env)).toEqual([]);
+        expect(readFileSync(path.join(env.home, '.config/plasma-workspace/env'), 'utf8')).toBe('not a folder\n');
+    });
+
+    test("(s7) a file the AppImage didn't write is never overwritten, and nothing is announced", () => {
+        const ownScript = fakeAppDir();
+        withKf6(ownScript);
+        mkdirSync(path.dirname(scriptPath(ownScript)), { recursive: true });
+        writeFileSync(scriptPath(ownScript), '# the user\'s own\n');
+        run(ownScript, [], { APPIMAGE: appImage() });
+        expect(readFileSync(scriptPath(ownScript), 'utf8')).toBe("# the user's own\n");
+        expect(readFileSync(recordPath(ownScript), 'utf8')).not.toContain(QT_SCRIPT);
+        expect(notifyLines(ownScript)).toEqual([]);
+
+        const ownPlugin = fakeAppDir();
+        withKf6(ownPlugin);
+        mkdirSync(path.dirname(pluginPath(ownPlugin)), { recursive: true });
+        writeFileSync(pluginPath(ownPlugin), 'their plugin\n');
+        run(ownPlugin, [], { APPIMAGE: appImage() });
+        expect(readFileSync(pluginPath(ownPlugin), 'utf8')).toBe('their plugin\n');
+        expect(existsSync(scriptPath(ownPlugin))).toBe(false);
+        expect(notifyLines(ownPlugin)).toEqual([]);
     });
 
     test("(q) every Exec of the AppImage's Dolphin menu runs the AppImage", () => {
