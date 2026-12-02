@@ -170,6 +170,16 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
         expect(sh).toContain('IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"');
     });
 
+    test("a plugin that won't load reaches the load message, and a bad tarball is a FAIL, not an abort (#593)", () => {
+        const sh = read('packaging/linux/verify-release.sh');
+        // The checker exits 1 on plugin-bad; as the container's last command that would read as "installing failed"
+        expect(sh.match(/^\s*python3 \/check-dolphin-plugin\.py \|\| true$/gm)?.length).toBe(3);
+        expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
+        // A missing or corrupt tarball must print FAIL and set failed=1 rather than abort under set -e
+        expect(sh).not.toMatch(/^tar_listing="\$\(tar -tzf/m);
+        expect(sh).toMatch(/if tar_listing="\$\(tar -tzf "\$DIST\/\$TAR"\)" && grep -Fqx "\$PLUGIN_TAR_PATH" <<<"\$tar_listing"; then/);
+    });
+
     test('check-dolphin-plugin.py compiles and speaks plugin-ok / plugin-bad', () => {
         const script = path.join(root, 'packaging', 'linux', 'check-dolphin-plugin.py');
         const cache = mkdtempSync(path.join(tmpdir(), 'pycache-'));

@@ -182,12 +182,13 @@ fi
 # 5. Dolphin's overlay-icon plugin (#593): in the tarball; in the .deb and the .rpm at the one folder Qt looks in, and
 # Qt loads it; and the tarball's `install.sh --system` skips it without Qt, installs it with Qt, and uninstalls it
 echo "==> $TAR: looking for Dolphin's plugin..."
-# List first: `tar | grep -q` under pipefail fails when grep quits early and tar dies of SIGPIPE
-tar_listing="$(tar -tzf "$DIST/$TAR")"
-if grep -Fqx "$PLUGIN_TAR_PATH" <<<"$tar_listing"; then
+# List first: `tar | grep -q` under pipefail fails when grep quits early and tar dies of SIGPIPE. Inside the `if`, a
+# missing or corrupt tarball is a FAIL here, not an abort of the whole script. The checker's own exit is ignored in each
+# container (`|| true`): a plugin-bad must reach the "Qt must load it" message, and only plugin-ok passes.
+if tar_listing="$(tar -tzf "$DIST/$TAR")" && grep -Fqx "$PLUGIN_TAR_PATH" <<<"$tar_listing"; then
   echo "PASS tarball: has $PLUGIN_TAR_PATH"
 else
-  echo "FAIL tarball: $PLUGIN_TAR_PATH is missing"
+  echo "FAIL tarball: $TAR can't be listed or $PLUGIN_TAR_PATH is missing"
   failed=1
 fi
 
@@ -197,7 +198,7 @@ if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mou
     apt-get update -qq >/dev/null 2>&1 || { echo 'apt-get update failed'; exit 1; }
     apt-get install -y -qq /pkgs/$DEB python3-pyqt6 libkf6kiocore6 >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
     dpkg -L kosidhar-protondrive | grep '/protondrive_overlay\.so\$' | sed 's/^/plugin-file: /'
-    python3 /check-dolphin-plugin.py
+    python3 /check-dolphin-plugin.py || true
   " 2>&1)"; then
   files="$(sed -n 's/^plugin-file: //p' <<<"$out")"
   if [ "$files" = "$PLUGIN_DEB_PATH" ] && grep -q "^plugin-ok: " <<<"$out"; then
@@ -222,7 +223,7 @@ if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mou
     apt-get update -qq >/dev/null 2>&1 || { echo 'apt-get update failed'; exit 1; }
     apt-get install -y -qq python3-pyqt6 libkf6kiocore6 >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
     ./install.sh --system >/tmp/install.log 2>&1 || { tail -5 /tmp/install.log; echo 'install.sh --system failed'; exit 1; }
-    python3 /check-dolphin-plugin.py
+    python3 /check-dolphin-plugin.py || true
     ./install.sh --system --uninstall >/tmp/uninstall.log 2>&1 || { tail -5 /tmp/uninstall.log; echo 'install.sh --system --uninstall failed'; exit 1; }
     if [ ! -e $PLUGIN_DEB_PATH ]; then echo plugin-removed; fi
   " 2>&1)"; then
@@ -245,7 +246,7 @@ for image in $RPM_IMAGES; do
       set -u
       dnf install -y "/pkgs/$RPM" python3-pyqt6 "libKF6KIOCore.so.6()(64bit)" >/tmp/dnf.log 2>&1 || { grep -iE "conflict|error|no match" /tmp/dnf.log | head -8; exit 1; }
       rpm -ql kosidhar-protondrive | grep "/protondrive_overlay\.so\$" | sed "s/^/plugin-file: /"
-      python3 /check-dolphin-plugin.py
+      python3 /check-dolphin-plugin.py || true
     ' 2>&1)"; then
     files="$(sed -n 's/^plugin-file: //p' <<<"$out")"
     if [ "$files" = "$PLUGIN_RPM_PATH" ] && grep -q "^plugin-ok: " <<<"$out"; then
