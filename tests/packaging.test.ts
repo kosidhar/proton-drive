@@ -495,7 +495,14 @@ describe("Dolphin's status icons plugin in the packages (#593)", () => {
         ]) {
             expect(sh).toContain(part);
         }
-        expect(sh.indexOf('ctest')).toBeLessThan(sh.indexOf('install -m644'));
+        // Each path runs ctest before its own copy: the --native one, then the docker one (from `docker run` on)
+        const native = sh.slice(sh.indexOf('if [ "$NATIVE" = 1 ]'), sh.indexOf('docker run'));
+        const docker = sh.slice(sh.indexOf('docker run'));
+        for (const part of [native, docker]) {
+            expect(part).toContain('ctest --test-dir');
+            expect(part).toContain('install -m644');
+            expect(part.indexOf('ctest --test-dir')).toBeLessThan(part.indexOf('install -m644'));
+        }
     });
 
     test("build-dolphin-plugin.sh --native warns and removes an old plugin when KF6 KIO can't be found", () => {
