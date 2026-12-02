@@ -690,6 +690,24 @@ describe('AppImage AppRun', () => {
 
     const recordLines = (env: Env) => readFileSync(recordPath(env), 'utf8').trim().split('\n');
 
+    test("(s9) a Plasma 6 copy the AppImage can't place (a symlink there) leaves its login script alone, as before (#617)", async () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(scriptPath(env))).toBe(true);
+        // Someone points the plugin path at their own build
+        const own = path.join(env.home, 'my-build', PLUGIN);
+        mkdirSync(path.dirname(own), { recursive: true });
+        writeFileSync(own, 'my own build\n');
+        rmSync(pluginPath(env));
+        symlinkSync(own, pluginPath(env));
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(pluginPath(env), 'utf8')).toBe('my own build\n');
+        expect(existsSync(scriptPath(env))).toBe(true);
+        expect(recordLines(env)).toContain(scriptPath(env));
+    });
+
     test('(p1) KF5 alone: the Plasma 5 copy and the script, with one notification in a Plasma 5 session (#617)', async () => {
         const env = fakeAppDir();
         withKf5(env);

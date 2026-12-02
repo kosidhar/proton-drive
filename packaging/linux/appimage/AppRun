@@ -206,7 +206,9 @@ $1"; }
             # In the background: a notification server that isn't up yet must not hold the app's start
             notify-send --app-name="Proton Drive" -- "Dolphin's sync status icons" "Dolphin shows them after you log out and back in." >/dev/null 2>&1 &
           fi
-        else
+        elif [ ! -e "$qp" ] && [ ! -L "$qp" ] && [ ! -e "$qp5" ] && [ ! -L "$qp5" ]; then
+          # Neither copy is there. Something else at either path (a symlink, a file we didn't write) keeps the
+          # script, as before: it may be what puts that copy on QT_PLUGIN_PATH
           take_back "$qs" "$as" "$config"
           mine="$(printf '%s\n' "$mine" | grep -vxF -e "$qs")"
         fi
