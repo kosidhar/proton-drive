@@ -112,8 +112,8 @@ extension's constants, copied as they are.
 - **Build:**
   - The plugin is built in a pinned `debian:13` container: Qt 6.8, KF6 6.13. Debian 13 is the oldest KF6 platform
     supported. Qt refuses a plugin built against a newer Qt than it runs, so this lets it load wherever KF6 is.
-  - It needs a newer glibc than 2.35 (2.41). Every KF6 distro has that, so the plugin is left out of `package.sh`'s
-    2.35 check. That check covers the three programs, which stay at 2.35.
+  - It needs glibc 2.33, `GLIBCXX_3.4.29` and Qt 6.8 (measured in #614). Every KF6 distro has that, so the plugin is
+    still left out of `package.sh`'s 2.35 check. That check covers the three programs, which stay at 2.35.
 - **Where each format puts it:**
   - Staged at `usr/lib/qt6/plugins/kf6/overlayicon/`, Arch's Qt plugin folder, so the Arch package uses the staged tree
     as it is.
@@ -141,9 +141,10 @@ extension's constants, copied as they are.
   - never through symlinks;
   - nothing when a package install already provides the plugin.
 - **`install.sh --uninstall`** removes both files.
-- **Not yet checked:** that Plasma 6, started through systemd, passes the login script's variable to Dolphin. That's
-  checked first, in a real Plasma 6 session (a VM or the Bazzite user). If it doesn't, the fallback is
-  `~/.config/environment.d/`.
+- **What Plasma 6.4 does with the login script:** `startplasma-wayland.cpp` and `startplasma.cpp`. `runEnvironmentScripts()`
+  sources `plasma-workspace/env/*.sh` with `/bin/sh`. Then `syncDBusEnvironment()` sends the whole environment to D-Bus's
+  and systemd's launch environment before `startPlasmaSession`. So the script reaches Dolphin, and `environment.d` isn't
+  needed. A real Plasma 6 session confirms it after release.
 
 ### Tests
 
@@ -195,6 +196,8 @@ Then a new issue for Plasma 5.
   paths: Debian multiarch, `/usr/lib64` or `/usr/lib`. In that case nothing is copied and no login script is written.
 - **`QT_PLUGIN_PATH`:** the login script appends `~/.local/lib/qt6/plugins` after any value already set, and never
   replaces it.
+- **The login script** is one shared file, `linux/dolphin/protondrive-qt-plugins.sh`, staged in every format. Its first
+  line is a marker (`# X-Kosidhar-ProtonDrive=true`) that `--uninstall` checks, so a user's own file of that name stays.
 - **The log-out notice:**
   - `install.sh --user` prints it.
   - The AppImage sends one desktop notification, when it first writes the login script.

@@ -138,6 +138,8 @@ cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 cp -R "$ROOT/assets/app-icon/tray/"*.png "$STAGE/usr/share/protondrive/tray/"
 cp -R "$ROOT/assets/app-icon/tray/"*.png "$STAGE/usr/share/icons/hicolor/64x64/apps/"
 install -Dm755 "$ROOT/linux/tray/proton_drive_tray.py" "$STAGE/usr/share/protondrive/proton_drive_tray.py"
+# Plasma login script for --user installs (#593): the packages never use it
+install -Dm644 "$ROOT/linux/dolphin/protondrive-qt-plugins.sh" "$STAGE/usr/share/protondrive/protondrive-qt-plugins.sh"
 # The Files emblems: Always keep, Downloaded, Partly here, Online only
 for emblem in "$ROOT"/linux/icons/emblems/emblem-protondrive-*.svg; do
   install -Dm644 "$emblem" "$STAGE/usr/share/icons/hicolor/scalable/emblems/$(basename "$emblem")"

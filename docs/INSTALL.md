@@ -127,8 +127,9 @@ It installs the app, the service and the Files extension, but not their dependen
 - the Python bindings for Files (`python3-nautilus` or `nautilus-python`), for the status icons and right-click menu;
 - an AppIndicator library (`gir1.2-ayatanaappindicator3-0.1` or `libayatana-appindicator-gtk3`), for the tray icon.
 
-`./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either. Only `--system` adds
-Dolphin's sync status icons. On Plasma 6, Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
+`./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either. Both add
+Dolphin's sync status icons on Plasma 6. After `--system`, Dolphin shows them once every Dolphin window is closed; after
+`--user`, after you log out and back in (the install adds a small Plasma login script that lets Dolphin find the plugin).
 
 ## The first run
 

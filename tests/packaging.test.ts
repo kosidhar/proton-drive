@@ -591,12 +591,14 @@ describe("Dolphin's status icons plugin in the packages (#593)", () => {
 describe("install.sh and Dolphin's status icons plugin (#593)", () => {
     const sh = readFileSync(path.join(import.meta.dir, '..', 'packaging', 'linux', 'install.sh'), 'utf8');
 
-    test("install.sh --system puts Dolphin's plugin in Qt's plugin folder, and only in system mode", () => {
+    test("install.sh --system puts Dolphin's plugin in Qt's plugin folder", () => {
         expect(sh).toContain('qt6_plugin_dirs() {');
         expect(sh).toContain('qtpaths6');
         expect(sh).toContain('qtpaths-qt6');
         expect(sh).toContain('--query QT_INSTALL_PLUGINS');
         const globs = ['/usr/lib/*-linux-gnu/qt6/plugins', '/usr/lib64/qt6/plugins', '/usr/lib/qt6/plugins'];
+        // Each fallback is prefixed with the test hook's fake root
+        expect(sh).toContain('local host="${PROTONDRIVE_HOST_ROOT:-}"');
         const at = globs.map((g) => sh.indexOf(g));
         expect(at.every((i) => i >= 0)).toBe(true);
         expect(at[0]!).toBeLessThan(at[1]!);
@@ -618,7 +620,7 @@ describe("install.sh and Dolphin's status icons plugin (#593)", () => {
     test('the --user uninstall leaves the system plugin alone: the removal loop sits inside the system-mode block', () => {
         // Outside the guard, a --user uninstall would fail on a root-owned file under `set -e` and never reach warn_about_store
         expect(sh).toMatch(
-            /\n  if \[ "\$MODE" = "system" \]; then\n    for \w+ in \$\(qt6_plugin_dirs\); do\n      rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"\n    done\n  fi\n/,
+            /\n  if \[ "\$MODE" = "system" \]; then\n    for \w+ in \$\(qt6_plugin_dirs\); do\n      rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"\n    done\n  else\n/,
         );
     });
 
