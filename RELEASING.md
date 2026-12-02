@@ -64,6 +64,10 @@ The repo's general rules in `CLAUDE.md` apply too.
      installs the plugin in `~/.local/lib/qt6/plugins` and the Plasma login script in
      `~/.config/plasma-workspace/env`; Qt loads the plugin through the script's `QT_PLUGIN_PATH`; and `install.sh --user
      --uninstall` removes both. The release needs the `.AppImage` in `dist/release/` too.
+   - It does the same for the plugin's Plasma 5 build in Debian 12, with Qt 5. The `.deb`'s copy loads, and the
+     tarball's `install.sh --system` puts it in Qt 5's folder without asking for Qt 6. As a user, the tarball's
+     `install.sh --user` and the AppImage put it in `~/.local/lib/qt5/plugins`, where Qt 5 loads it through the login
+     script. The binaries' glibc check covers it too.
    - It must end with `are ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
 6. **Checksums,** for this version's files only: `dist/release/` also keeps older builds.
    ```bash

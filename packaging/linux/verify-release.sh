@@ -4,7 +4,8 @@
 # puts files in, and check it owns no folder but its own. Then start the daemon, the app and the drive helper. Also
 # checks that no binary needs a glibc newer than 2.35, and that Dolphin's overlay-icon plugin (#593) is in every package
 # where Qt looks for it and that Qt loads it, also from the tarball's `install.sh --user` and the AppImage's AppRun,
-# which install it for one user with a login script. Run it after package.sh and before publishing (see RELEASING.md).
+# which install it for one user with a login script. Its Plasma 5 build (#617) gets the same checks in Debian 12, with
+# Qt 5. Run it after package.sh and before publishing (see RELEASING.md).
 #
 # Needs docker. Pulls the official ubuntu:22.04, debian:12, debian:13 and fedora images and, inside them, packages from their
 # archives.
@@ -15,6 +16,7 @@
 #   PLUGIN_DEB_IMAGE="debian:14"        to check Dolphin's plugin from the .deb and the tarball in another image (it needs
 #                                       Qt 6.8+ and KDE Frameworks 6, so not Ubuntu 22.04 or Debian 12). The tarball's
 #                                       `install.sh --user` and the AppImage run there too, as a user
+#   PLUGIN_KF5_IMAGE="ubuntu:24.04"     to check the Plasma 5 plugin (Qt 5.15+ and KDE Frameworks 5) in another image
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -37,6 +39,14 @@ PLUGIN_RPM_PATH=/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
 LOGIN_SCRIPT_TAR_PATH="$TAR_DIR/share/protondrive/protondrive-qt-plugins.sh"
 USER_PLUGIN_REL=.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
 USER_SCRIPT_REL=.config/plasma-workspace/env/protondrive-qt-plugins.sh
+KF6_PACKAGES="python3-pyqt6 libkf6kiocore6"
+# The Plasma 5 build (#617): Qt 5's folders, checked in Debian 12 with PyQt5 and KF5's KIOWidgets (its plugin's library)
+PLUGIN_KF5_IMAGE="${PLUGIN_KF5_IMAGE:-debian:12}"
+PLUGIN5_TAR_PATH="$TAR_DIR/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+PLUGIN5_DEB_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins/kf5/overlayicon/protondrive_overlay.so
+PLUGIN5_RPM_PATH=/usr/lib64/qt5/plugins/kf5/overlayicon/protondrive_overlay.so
+USER_PLUGIN5_REL=.local/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so
+KF5_PACKAGES="python3-pyqt5 libkf5kiowidgets5"
 USER_NAME=protonuser
 FIRST_TIME_LINE="Dolphin shows them after you log out and back in."
 SKIP_LINE="Qt 6 isn't installed, so Dolphin's status icons were skipped"
@@ -56,11 +66,12 @@ done
 
 failed=0
 
-# 1. No binary in the package needs a newer glibc than the release supports
+# 1. No binary in the package needs a newer glibc than the release supports. Nor does the Plasma 5 plugin, built in
+# Ubuntu 22.04 for the same systems (#617); the Plasma 6 one is built in Debian 13 for systems that have it
 unpacked="$(mktemp -d)"
 trap 'rm -rf "$unpacked"' EXIT
 dpkg-deb -x "$DIST/$DEB" "$unpacked"
-need="$("$HERE/glibc-min.sh" "$unpacked/usr/bin/protondrive" "$unpacked/usr/bin/protondrive-gui" "$unpacked/usr/bin/protondrive-vfs")"
+need="$("$HERE/glibc-min.sh" "$unpacked/usr/bin/protondrive" "$unpacked/usr/bin/protondrive-gui" "$unpacked/usr/bin/protondrive-vfs" "$unpacked$PLUGIN5_DEB_PATH")"
 if [ "$(printf '%s\n' "$need" "$GLIBC_LIMIT" | sort -V | tail -n 1)" = "$GLIBC_LIMIT" ]; then
   echo "PASS glibc: the binaries need $need (limit $GLIBC_LIMIT)"
 else
@@ -202,6 +213,12 @@ else
   echo "FAIL tarball: $TAR can't be listed, or $PLUGIN_TAR_PATH or $LOGIN_SCRIPT_TAR_PATH is missing"
   failed=1
 fi
+if grep -Fqx "$PLUGIN5_TAR_PATH" <<<"${tar_listing-}"; then
+  echo "PASS tarball: has the Plasma 5 plugin, $PLUGIN5_TAR_PATH"
+else
+  echo "FAIL tarball: $PLUGIN5_TAR_PATH is missing"
+  failed=1
+fi
 
 echo "==> $PLUGIN_DEB_IMAGE: installing $DEB with PyQt6 and KIOCore, to load Dolphin's plugin..."
 if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" -e DEBIAN_FRONTEND=noninteractive "$PLUGIN_DEB_IMAGE" bash -c "
@@ -211,11 +228,11 @@ if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mou
     dpkg -L kosidhar-protondrive | grep '/protondrive_overlay\.so\$' | sed 's/^/plugin-file: /'
     python3 /check-dolphin-plugin.py || true
   " 2>&1)"; then
-  files="$(sed -n 's/^plugin-file: //p' <<<"$out")"
-  if [ "$files" = "$PLUGIN_DEB_PATH" ] && grep -q "^plugin-ok: " <<<"$out"; then
-    echo "PASS $PLUGIN_DEB_IMAGE: the .deb installs Dolphin's plugin at $PLUGIN_DEB_PATH, and Qt loads it"
+  files="$(sed -n 's/^plugin-file: //p' <<<"$out" | LC_ALL=C sort)"
+  if [ "$files" = "$(printf '%s\n' "$PLUGIN5_DEB_PATH" "$PLUGIN_DEB_PATH")" ] && grep -q "^plugin-ok: " <<<"$out"; then
+    echo "PASS $PLUGIN_DEB_IMAGE: the .deb installs Dolphin's plugins at $PLUGIN_DEB_PATH and $PLUGIN5_DEB_PATH, and Qt loads the Plasma 6 one"
   else
-    echo "FAIL $PLUGIN_DEB_IMAGE: the .deb must hold Dolphin's plugin at $PLUGIN_DEB_PATH only, and Qt must load it:"
+    echo "FAIL $PLUGIN_DEB_IMAGE: the .deb must hold Dolphin's plugins at $PLUGIN_DEB_PATH and $PLUGIN5_DEB_PATH only, and Qt must load the Plasma 6 one:"
     failed=1
   fi
 else
@@ -259,11 +276,11 @@ for image in $RPM_IMAGES; do
       rpm -ql kosidhar-protondrive | grep "/protondrive_overlay\.so\$" | sed "s/^/plugin-file: /"
       python3 /check-dolphin-plugin.py || true
     ' 2>&1)"; then
-    files="$(sed -n 's/^plugin-file: //p' <<<"$out")"
-    if [ "$files" = "$PLUGIN_RPM_PATH" ] && grep -q "^plugin-ok: " <<<"$out"; then
-      echo "PASS $image: the .rpm installs Dolphin's plugin at $PLUGIN_RPM_PATH, and Qt loads it"
+    files="$(sed -n 's/^plugin-file: //p' <<<"$out" | LC_ALL=C sort)"
+    if [ "$files" = "$(printf '%s\n' "$PLUGIN5_RPM_PATH" "$PLUGIN_RPM_PATH")" ] && grep -q "^plugin-ok: " <<<"$out"; then
+      echo "PASS $image: the .rpm installs Dolphin's plugins at $PLUGIN_RPM_PATH and $PLUGIN5_RPM_PATH, and Qt loads the Plasma 6 one"
     else
-      echo "FAIL $image: the .rpm must hold Dolphin's plugin at $PLUGIN_RPM_PATH only, and Qt must load it:"
+      echo "FAIL $image: the .rpm must hold Dolphin's plugins at $PLUGIN_RPM_PATH and $PLUGIN5_RPM_PATH only, and Qt must load the Plasma 6 one:"
       failed=1
     fi
   else
@@ -309,22 +326,24 @@ if [ -f "$HOME/$USER_SCRIPT_REL" ]; then . "$HOME/$USER_SCRIPT_REL"; fi
 python3 /check-dolphin-plugin.py || true
 '
 
-# $1: the user's script. Prints the container's output (its exit status is the user script's).
+# $1: the image, $2: the packages Qt needs to load the plugin, $3: the Qt major version (6, or 5 for Plasma 5), $4: where
+# the user's copy goes under its home, $5: the user's script. Prints the container's output (its exit status is the user
+# script's).
 run_as_user() {
   docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" \
-    -e DEBIAN_FRONTEND=noninteractive -e USER_SCRIPT="$1" -e TAR="$TAR" -e TAR_DIR="$TAR_DIR" -e APPIMAGE_FILE="$APPIMAGE_FILE" \
-    -e USER_PLUGIN_REL="$USER_PLUGIN_REL" -e USER_SCRIPT_REL="$USER_SCRIPT_REL" -e USER_NAME="$USER_NAME" \
-    "$PLUGIN_DEB_IMAGE" bash -c '
+    -e DEBIAN_FRONTEND=noninteractive -e USER_SCRIPT="$5" -e TAR="$TAR" -e TAR_DIR="$TAR_DIR" -e APPIMAGE_FILE="$APPIMAGE_FILE" \
+    -e USER_PLUGIN_REL="$4" -e USER_SCRIPT_REL="$USER_SCRIPT_REL" -e USER_NAME="$USER_NAME" -e QT_MAJOR="$3" -e PACKAGES="$2" \
+    "$1" bash -c '
     set -u
     apt-get update -qq >/dev/null 2>&1 || { echo "apt-get update failed"; exit 1; }
-    apt-get install -y -qq python3-pyqt6 libkf6kiocore6 >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
+    apt-get install -y -qq $PACKAGES >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
     useradd -m -s /bin/bash "$USER_NAME" || { echo "useradd failed"; exit 1; }
     su "$USER_NAME" -c "$USER_SCRIPT"
   ' 2>&1
 }
 
 echo "==> $PLUGIN_DEB_IMAGE: running the tarball's install.sh --user as a user (tarball --user)..."
-if out="$(run_as_user "$TAR_USER_SCRIPT")"; then
+if out="$(run_as_user "$PLUGIN_DEB_IMAGE" "$KF6_PACKAGES" 6 "$USER_PLUGIN_REL" "$TAR_USER_SCRIPT")"; then
   if grep -qx "install: exit 0" <<<"$out" && grep -Fq "    $FIRST_TIME_LINE" <<<"$out" \
     && grep -qx "installed: $USER_PLUGIN_EXPECTED" <<<"$out" \
     && grep -qx "installed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out" \
@@ -344,7 +363,7 @@ fi
 printf '%s\n' "$out" | sed 's/^/    /'
 
 echo "==> $PLUGIN_DEB_IMAGE: running the AppImage's AppRun as a user (AppImage)..."
-if out="$(run_as_user "$APPIMAGE_USER_SCRIPT")"; then
+if out="$(run_as_user "$PLUGIN_DEB_IMAGE" "$KF6_PACKAGES" 6 "$USER_PLUGIN_REL" "$APPIMAGE_USER_SCRIPT")"; then
   if grep -qx "app: protondrive-gui $VERSION" <<<"$out" \
     && grep -qx "installed: $USER_PLUGIN_EXPECTED" <<<"$out" \
     && grep -qx "installed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out" \
@@ -356,6 +375,95 @@ if out="$(run_as_user "$APPIMAGE_USER_SCRIPT")"; then
   fi
 else
   echo "FAIL $PLUGIN_DEB_IMAGE (AppImage): running the AppImage as a user failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+# 6. The Plasma 5 build (#617), in Debian 12 with Qt 5: the .deb's copy loads, the tarball's `install.sh --system` puts
+# it in Qt 5's folder without telling a Plasma 5 system to install Qt 6, and as a user the tarball's `install.sh --user`
+# and the AppImage put it under ~/.local/lib/qt5/plugins, where Qt 5 finds it through the login script
+echo "==> $PLUGIN_KF5_IMAGE: installing $DEB with PyQt5 and KIOWidgets, to load Dolphin's Plasma 5 plugin..."
+if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" \
+  -e DEBIAN_FRONTEND=noninteractive -e QT_MAJOR=5 -e DEB="$DEB" -e KF5_PACKAGES="$KF5_PACKAGES" "$PLUGIN_KF5_IMAGE" bash -c '
+    set -u
+    apt-get update -qq >/dev/null 2>&1 || { echo "apt-get update failed"; exit 1; }
+    apt-get install -y -qq "/pkgs/$DEB" $KF5_PACKAGES >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
+    python3 /check-dolphin-plugin.py || true
+  ' 2>&1)"; then
+  if grep -qx "plugin-ok: $PLUGIN5_DEB_PATH" <<<"$out"; then
+    echo "PASS $PLUGIN_KF5_IMAGE: Qt 5 loads the .deb's Plasma 5 plugin from $PLUGIN5_DEB_PATH"
+  else
+    echo "FAIL $PLUGIN_KF5_IMAGE: Qt 5 must load the .deb's Plasma 5 plugin from $PLUGIN5_DEB_PATH:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_KF5_IMAGE: installing the .deb with PyQt5 and KIOWidgets failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+echo "==> $PLUGIN_KF5_IMAGE: running the tarball's install.sh --system (Plasma 5)..."
+if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" \
+  -e DEBIAN_FRONTEND=noninteractive -e QT_MAJOR=5 -e TAR="$TAR" -e TAR_DIR="$TAR_DIR" -e KF5_PACKAGES="$KF5_PACKAGES" \
+  -e PLUGIN5_DEB_PATH="$PLUGIN5_DEB_PATH" "$PLUGIN_KF5_IMAGE" bash -c '
+    set -u
+    tar -xzf "/pkgs/$TAR" -C /tmp || { echo "extracting the tarball failed"; exit 1; }
+    cd "/tmp/$TAR_DIR" || exit 1
+    apt-get update -qq >/dev/null 2>&1 || { echo "apt-get update failed"; exit 1; }
+    apt-get install -y -qq $KF5_PACKAGES >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
+    ./install.sh --system >/tmp/install.log 2>&1 || { tail -5 /tmp/install.log; echo "install.sh --system failed"; exit 1; }
+    sed "s/^/install-out: /" /tmp/install.log
+    python3 /check-dolphin-plugin.py || true
+    ./install.sh --system --uninstall >/tmp/uninstall.log 2>&1 || { tail -5 /tmp/uninstall.log; echo "install.sh --system --uninstall failed"; exit 1; }
+    if [ ! -e "$PLUGIN5_DEB_PATH" ]; then echo plugin-removed; fi
+  ' 2>&1)"; then
+  if grep -qx "plugin-ok: $PLUGIN5_DEB_PATH" <<<"$out" && ! grep -Fq "$SKIP_LINE" <<<"$out" \
+    && grep -qx "plugin-removed" <<<"$out"; then
+    echo "PASS $PLUGIN_KF5_IMAGE: install.sh --system puts the Plasma 5 plugin where Qt 5 loads it, without the Qt 6 hint, and --uninstall removes it"
+  else
+    echo "FAIL $PLUGIN_KF5_IMAGE: install.sh --system must put the Plasma 5 plugin at $PLUGIN5_DEB_PATH where Qt 5 loads it, not say \"$SKIP_LINE\", and --uninstall must remove it:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_KF5_IMAGE: running the tarball's installer failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+USER_PLUGIN5_EXPECTED="/home/$USER_NAME/$USER_PLUGIN5_REL"
+echo "==> $PLUGIN_KF5_IMAGE: running the tarball's install.sh --user as a user (tarball --user, Plasma 5)..."
+if out="$(run_as_user "$PLUGIN_KF5_IMAGE" "$KF5_PACKAGES" 5 "$USER_PLUGIN5_REL" "$TAR_USER_SCRIPT")"; then
+  if grep -qx "install: exit 0" <<<"$out" && grep -Fq "    $FIRST_TIME_LINE" <<<"$out" \
+    && grep -qx "installed: $USER_PLUGIN5_EXPECTED" <<<"$out" \
+    && grep -qx "installed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out" \
+    && grep -qx "plugin-ok: $USER_PLUGIN5_EXPECTED" <<<"$out" \
+    && grep -qx "uninstall: exit 0" <<<"$out" \
+    && grep -qx "removed: $USER_PLUGIN5_EXPECTED" <<<"$out" \
+    && grep -qx "removed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out"; then
+    echo "PASS $PLUGIN_KF5_IMAGE (tarball --user, Plasma 5): install.sh --user installs the Plasma 5 plugin and the login script, Qt 5 loads the plugin from $USER_PLUGIN5_EXPECTED, and --user --uninstall removes both"
+  else
+    echo "FAIL $PLUGIN_KF5_IMAGE (tarball --user, Plasma 5): install.sh --user must install the Plasma 5 plugin and the login script and say \"$FIRST_TIME_LINE\", Qt 5 must load the plugin from $USER_PLUGIN5_EXPECTED once the script has run, and --user --uninstall must remove both:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_KF5_IMAGE (tarball --user, Plasma 5): running the tarball's installer as a user failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+echo "==> $PLUGIN_KF5_IMAGE: running the AppImage's AppRun as a user (AppImage, Plasma 5)..."
+if out="$(run_as_user "$PLUGIN_KF5_IMAGE" "$KF5_PACKAGES" 5 "$USER_PLUGIN5_REL" "$APPIMAGE_USER_SCRIPT")"; then
+  if grep -qx "app: protondrive-gui $VERSION" <<<"$out" \
+    && grep -qx "installed: $USER_PLUGIN5_EXPECTED" <<<"$out" \
+    && grep -qx "installed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out" \
+    && grep -qx "plugin-ok: $USER_PLUGIN5_EXPECTED" <<<"$out"; then
+    echo "PASS $PLUGIN_KF5_IMAGE (AppImage, Plasma 5): AppRun starts, writes the Plasma 5 plugin and the login script, and Qt 5 loads the plugin from $USER_PLUGIN5_EXPECTED"
+  else
+    echo "FAIL $PLUGIN_KF5_IMAGE (AppImage, Plasma 5): AppRun must start, write the Plasma 5 plugin and the login script, and Qt 5 must load the plugin from $USER_PLUGIN5_EXPECTED once the script has run:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_KF5_IMAGE (AppImage, Plasma 5): running the AppImage as a user failed:"
   failed=1
 fi
 printf '%s\n' "$out" | sed 's/^/    /'

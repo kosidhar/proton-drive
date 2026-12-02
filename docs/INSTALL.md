@@ -28,7 +28,8 @@ away.
   KStatusNotifierItem Support" extension.
 - **Cinnamon:** for Nemo's status icons and right-click menu, also install `nemo-python`, then restart Nemo (`nemo -q`).
 - **KDE Plasma:** Dolphin's right-click menu (a **Proton Drive** submenu) needs nothing more. It shows results as desktop
-  notifications. On Plasma 6, Dolphin also shows the status icons after Dolphin is restarted (close every Dolphin window).
+  notifications. On Plasma 5 and 6, Dolphin also shows the status icons after Dolphin is restarted (close every Dolphin
+  window).
 
 To update, install the new version's `.deb` the same way.
 
@@ -85,8 +86,8 @@ Each time it runs, the AppImage sets up the following, pointing at where the App
 - the Proton Drive submenu of KDE's Dolphin (keep, free up space, hide, share, sync);
 - on Cinnamon, the Nemo extension (status icons and the same right-click menu), if `nemo-python` is installed;
 - on GNOME, the Files extension (status icons and right-click menu), if `nautilus-python` is installed;
-- on KDE Plasma 6, Dolphin's sync status icons: the plugin in `~/.local/lib/qt6/plugins` and a login script in
-  `~/.config/plasma-workspace/env`, unless a package already has them. Dolphin shows them after you log out and back
+- on KDE Plasma 5 and 6, Dolphin's sync status icons: the plugin in `~/.local/lib/qt6/plugins` (`qt5` on Plasma 5) and
+  a login script in `~/.config/plasma-workspace/env`, unless a package already has them. Dolphin shows them after you log out and back
   in, and the AppImage says so once.
 
 Files and Nemo only load extensions when they start, so after the first run quit them once (`nautilus -q`,
@@ -111,7 +112,8 @@ rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop
    ~/.local/share/nemo-python/extensions/proton_drive_nemo.py \
    ~/.local/share/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg \
    ~/.local/share/proton-drive-ubuntu/appimage \
-   ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
+   ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
+   ~/.local/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so
 # Dolphin's login script, unless you've edited its first line
 f="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
 if [ "$(head -n 1 "$f" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then rm -f "$f"; fi
@@ -138,7 +140,7 @@ It installs the app, the service and the Files extension, but not their dependen
 - an AppIndicator library (`gir1.2-ayatanaappindicator3-0.1` or `libayatana-appindicator-gtk3`), for the tray icon.
 
 `./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either. Both add
-Dolphin's sync status icons on Plasma 6. After `--system`, Dolphin shows them once every Dolphin window is closed; after
+Dolphin's sync status icons on Plasma 5 and 6. After `--system`, Dolphin shows them once every Dolphin window is closed; after
 `--user`, after you log out and back in (the install adds a small Plasma login script that lets Dolphin find the plugin).
 
 ## The first run
