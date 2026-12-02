@@ -34,6 +34,7 @@ pre-release.
 
 ### Changed
 
+- The project moved to [github.com/kosidhar/proton-drive-linux](https://github.com/kosidhar/proton-drive-linux). Links to the old address still lead there, and nothing changes for an installed app: its commands, package name and settings stay the same (#612).
 - A sync pass downloads up to 6 new files of a folder at once instead of one after another: a first sync, a kept folder or a folder of many small files comes down several times faster. Anything else (edits, moves, deletes, conflicts) is still taken one at a time, in its order (#560).
 - A sync pass fetches the listings of the next 4 subfolders it goes into ahead, while it is busy with the one before them: a tree of many small folders (a show's episodes, a game) syncs faster, and a pass after a restart reaches new files sooner. A listing fetched ahead is used only if it is at most 5 seconds old and nothing has changed in Proton Drive since, as far as the app can tell (a change it made itself, or one Proton Drive has told it of); otherwise the folder is listed again when the pass gets there. Each listing is still recorded and acted on when the pass reaches its folder (#561).
 
@@ -96,8 +97,8 @@ The first public pre-release.
 - An app and a tray menu with status, storage, activity and settings, and Proton Drive's trash on the web.
 - Packages: `.deb`, `.rpm`, AppImage and a tarball.
 
-[Unreleased]: https://github.com/kosidhar/proton-drive/compare/v0.1.3...HEAD
-[0.1.3]: https://github.com/kosidhar/proton-drive/releases/tag/v0.1.3
-[0.1.2]: https://github.com/kosidhar/proton-drive/releases/tag/v0.1.2
-[0.1.1]: https://github.com/kosidhar/proton-drive/releases/tag/v0.1.1
-[0.1.0]: https://github.com/kosidhar/proton-drive/releases/tag/v0.1.0
+[Unreleased]: https://github.com/kosidhar/proton-drive-linux/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.3
+[0.1.2]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.2
+[0.1.1]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.1
+[0.1.0]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.0

@@ -39,7 +39,7 @@ syncs: changes made through the link aren't uploaded.
   both versions.
 - **Virtual drive:** the link is in the drive's hidden store, where you can't see it from the drive. The drive shows
   Proton Drive's copy in its place, but that can't be opened, and the link can't be removed from the drive yet
-  ([#588](https://github.com/kosidhar/proton-drive/issues/588)). Don't delete that item through the drive: that moves
+  ([#588](https://github.com/kosidhar/proton-drive-linux/issues/588)). Don't delete that item through the drive: that moves
   Proton Drive's copy to its trash.
 
 ## Status icons

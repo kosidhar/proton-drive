@@ -7,8 +7,8 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dir, '..');
 const read = (rel: string) => readFileSync(path.join(ROOT, rel), 'utf8');
 const version = () => JSON.parse(read('package.json')).version as string;
-const ADVISORIES = 'https://github.com/kosidhar/proton-drive/security/advisories/new';
-const SECURITY_POLICY = 'https://github.com/kosidhar/proton-drive/blob/main/SECURITY.md';
+const ADVISORIES = 'https://github.com/kosidhar/proton-drive-linux/security/advisories/new';
+const SECURITY_POLICY = 'https://github.com/kosidhar/proton-drive-linux/blob/main/SECURITY.md';
 /** Positive when a is newer than b. MAJOR.MINOR.PATCH, then a release after its own -pre.N, and pre.N by number. */
 function versionOrder(a: string, b: string): number {
     const parse = (v: string) => {
@@ -54,7 +54,7 @@ describe('CHANGELOG.md (#519)', () => {
 
     test('every version links to its release', () => {
         for (const [, v] of versions()) {
-            expect(changelog()).toContain(`[${v}]: https://github.com/kosidhar/proton-drive/releases/tag/v${v}`);
+            expect(changelog()).toContain(`[${v}]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v${v}`);
         }
     });
 });
@@ -68,7 +68,7 @@ describe('RELEASING.md uses the changelog (#519)', () => {
         for (const step of [
             'rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`',
             'add a new, empty `## [Unreleased]` above it',
-            '`[X.Y.Z]: https://github.com/kosidhar/proton-drive/releases/tag/vX.Y.Z`',
+            '`[X.Y.Z]: https://github.com/kosidhar/proton-drive-linux/releases/tag/vX.Y.Z`',
             '`compare/vX.Y.Z...HEAD`',
         ]) {
             const at = releasing.indexOf(step);
@@ -146,4 +146,16 @@ describe('issue and PR templates (#519)', () => {
         expect(pr).toMatch(/How it was tested/);
         expect(pr).toMatch(/data safety/i);
     });
+});
+
+// The repository was renamed to kosidhar/proton-drive-linux (#612). GitHub redirects the old name only while no new
+// repository takes it, so current files link to the new name; the specs and plans keep theirs as history.
+test('every link uses the repository\'s current name (#612)', () => {
+    const OLD_NAME = /kosidhar\/proton-drive(?!-linux)/;
+    const listed = Bun.spawnSync(['git', 'ls-files', '-z'], { cwd: ROOT }).stdout.toString().split('\0');
+    const found = listed
+        .filter((f) => f !== '' && !f.startsWith('docs/superpowers/') && !f.startsWith('vendor/'))
+        .filter((f) => !/\.(png|jpe?g|gif|webp|ico|svg|ttf|otf|woff2?|lockb|sqlite)$/i.test(f))
+        .filter((f) => existsSync(path.join(ROOT, f)) && OLD_NAME.test(read(f)));
+    expect(found).toEqual([]);
 });

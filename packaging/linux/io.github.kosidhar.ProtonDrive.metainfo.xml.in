@@ -23,7 +23,7 @@
     </ul>
   </description>
   <launchable type="desktop-id">io.github.kosidhar.ProtonDrive.desktop</launchable>
-  <url type="homepage">https://github.com/kosidhar/proton-drive</url>
+  <url type="homepage">https://github.com/kosidhar/proton-drive-linux</url>
   <provides>
     <binary>protondrive-gui</binary>
     <binary>protondrive</binary>

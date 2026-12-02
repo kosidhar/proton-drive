@@ -7,7 +7,7 @@
 - A Proton account with Proton Drive.
 - For online-only files (the virtual drive): FUSE 3. The `.deb`, `.rpm` and Arch packages install it.
 
-Download the package for your system from the [releases page](https://github.com/kosidhar/proton-drive/releases).
+Download the package for your system from the [releases page](https://github.com/kosidhar/proton-drive-linux/releases).
 Every release lists its files' SHA-256 checksums in `SHA256SUMS`: `sha256sum -c SHA256SUMS --ignore-missing` checks
 yours.
 
@@ -67,7 +67,7 @@ You have two options on immutable Fedora desktops:
 ## Arch Linux and Manjaro
 
 Download `kosidhar-protondrive-<version>-linux-x86_64.tar.gz` and `PKGBUILD` from the same release on the
-[Releases](https://github.com/kosidhar/proton-drive/releases) page, put both in one folder, and run `makepkg -si`
+[Releases](https://github.com/kosidhar/proton-drive-linux/releases) page, put both in one folder, and run `makepkg -si`
 there. For the Files integration and the tray icon, install `nautilus-python` and `libayatana-appindicator`.
 
 ## AppImage (any distribution, nothing to install)

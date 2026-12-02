@@ -3,7 +3,7 @@
 ## Reporting a problem
 
 **Please don't open a public issue for a security problem.** Report it privately through GitHub instead:
-[report a vulnerability](https://github.com/kosidhar/proton-drive/security/advisories/new). Only the maintainer sees
+[report a vulnerability](https://github.com/kosidhar/proton-drive-linux/security/advisories/new). Only the maintainer sees
 it.
 
 If that page isn't available, open an issue titled **Security contact**, with no details in it, and you'll be given a

@@ -19,7 +19,7 @@ The repo's general rules in `CLAUDE.md` apply too.
    In `CHANGELOG.md`:
    - rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` (today's date);
    - add a new, empty `## [Unreleased]` above it;
-   - at the bottom, add `[X.Y.Z]: https://github.com/kosidhar/proton-drive/releases/tag/vX.Y.Z` and point the
+   - at the bottom, add `[X.Y.Z]: https://github.com/kosidhar/proton-drive-linux/releases/tag/vX.Y.Z` and point the
      `[Unreleased]` link at `compare/vX.Y.Z...HEAD`.
 
    Read the section through: it becomes the release notes, so every line should make sense to someone using the app.

@@ -1494,8 +1494,8 @@ impl Notice {
 const UNOFFICIAL_TITLE: &str = "An unofficial app";
 const UNOFFICIAL_BODY: &str = "This app isn't made, endorsed or supported by Proton AG. It's an independent open-source app that syncs your Proton Drive using Proton's open-source Drive SDK. Your files stay end-to-end encrypted.";
 const UNOFFICIAL_SOURCE_LEAD: &str = "Source code:";
-const UNOFFICIAL_SOURCE_LINK: &str = "github.com/kosidhar/proton-drive";
-const UNOFFICIAL_SOURCE_URL: &str = "https://github.com/kosidhar/proton-drive";
+const UNOFFICIAL_SOURCE_LINK: &str = "github.com/kosidhar/proton-drive-linux";
+const UNOFFICIAL_SOURCE_URL: &str = "https://github.com/kosidhar/proton-drive-linux";
 const UNOFFICIAL_QUIT: &str = "Quit";
 const UNOFFICIAL_ACCEPT: &str = "I understand";
 
@@ -6640,7 +6640,7 @@ mod tests {
         let launched = || home::LAUNCHED.with(|l| std::mem::take(&mut *l.borrow_mut()));
         launched();
         h.click(h.text_at(UNOFFICIAL_SOURCE_LINK).expect("the link"));
-        assert_eq!(launched(), ["https://github.com/kosidhar/proton-drive"]);
+        assert_eq!(launched(), ["https://github.com/kosidhar/proton-drive-linux"]);
         assert!(h.text_at(UNOFFICIAL_TITLE).is_some(), "following the link leaves it open");
 
         // The click's own frame is the one that asks to close

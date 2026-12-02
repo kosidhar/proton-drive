@@ -93,7 +93,7 @@ describe('the README and docs (#521)', () => {
     test('installing means downloading a release, with apt rather than dpkg, and no systemd step to remember', () => {
         const readme = read('README.md');
         const install = readme.slice(readme.indexOf('## Install'), readme.indexOf('## Works best with'));
-        expect(install).toContain('https://github.com/kosidhar/proton-drive/releases');
+        expect(install).toContain('https://github.com/kosidhar/proton-drive-linux/releases');
         expect(install).toContain('sudo apt install ./kosidhar-protondrive-<version>-linux-amd64.deb');
         expect(install).not.toContain('dpkg -i');
         expect(install).not.toContain('systemctl');

@@ -7,8 +7,8 @@
 **An unofficial desktop app for Proton Drive.** Your whole Drive in Files, with files that download only when you
 open them, two-way sync, and sharing, built on Proton's own Drive SDK.
 
-[![CI](https://github.com/kosidhar/proton-drive/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kosidhar/proton-drive/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/kosidhar/proton-drive?include_prereleases&label=release)](https://github.com/kosidhar/proton-drive/releases)
+[![CI](https://github.com/kosidhar/proton-drive-linux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kosidhar/proton-drive-linux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/kosidhar/proton-drive-linux?include_prereleases&label=release)](https://github.com/kosidhar/proton-drive-linux/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 <img src="docs/images/files.png" alt="Proton Drive in GNOME Files: folders and files with status icons for kept, downloaded, online only and syncing, and Proton Docs and Sheets" width="820">
@@ -55,7 +55,7 @@ downloaded, online only, or syncing.</sub>
 
 You need a 64-bit Intel or AMD PC with Ubuntu 22.04, Debian 12 or newer (or any distribution with glibc 2.35 or newer),
 and a Proton account with Drive. Download your package from the
-[releases page](https://github.com/kosidhar/proton-drive/releases), then:
+[releases page](https://github.com/kosidhar/proton-drive-linux/releases), then:
 
 | System | Package | Install it with |
 | :--- | :--- | :--- |
@@ -129,13 +129,13 @@ and about 2,500 automated tests run on every change. It was built with a lot of 
 change goes through those tests and a review.
 
 **Not there yet:**
-- version history ([#515](https://github.com/kosidhar/proton-drive/issues/515));
-- streaming large files ([#516](https://github.com/kosidhar/proton-drive/issues/516));
-- backing up other folders as a computer ([#514](https://github.com/kosidhar/proton-drive/issues/514));
+- version history ([#515](https://github.com/kosidhar/proton-drive-linux/issues/515));
+- streaming large files ([#516](https://github.com/kosidhar/proton-drive-linux/issues/516));
+- backing up other folders as a computer ([#514](https://github.com/kosidhar/proton-drive-linux/issues/514));
 - an ARM build;
 - shared items in the drive itself.
 
-The [open issues](https://github.com/kosidhar/proton-drive/issues) list the rest.
+The [open issues](https://github.com/kosidhar/proton-drive-linux/issues) list the rest.
 
 ## Documentation
 
