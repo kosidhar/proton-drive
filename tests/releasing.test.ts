@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { lstatSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 // How to release, and how to install on the owner's laptop, written down for any agent (#510)
@@ -140,5 +141,47 @@ describe('the release process is written down for every agent (#510)', () => {
         // Truncated stream (missing TRAILER!!!) and empty archive must also fail
         expect(runChecker(cpioEntry('./usr/bin/protondrive', 0o100755)).exitCode).toBe(1);
         expect(runChecker(cpioEntry('TRAILER!!!', 0)).exitCode).toBe(1);
+    });
+});
+
+describe("the release check proves Dolphin's plugin ships and loads (#593)", () => {
+    test("verify-release.sh checks that each package carries Dolphin's plugin where Qt looks, and that it loads (#593)", () => {
+        const file = path.join(root, 'packaging', 'linux', 'verify-release.sh');
+        expect(Bun.spawnSync(['bash', '-n', file]).exitCode).toBe(0);
+        const sh = read('packaging/linux/verify-release.sh');
+        for (const part of [
+            'PLUGIN_DEB_IMAGE="${PLUGIN_DEB_IMAGE:-debian:13}"',
+            'check-dolphin-plugin.py',
+            '/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            '/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            'lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            'python3-pyqt6',
+            'libkf6kiocore6',
+            'libKF6KIOCore.so.6()(64bit)',
+            'install.sh --system',
+            'install.sh --system --uninstall',
+            "Qt 6 isn't installed, so Dolphin's status icons were skipped",
+            'plugin-ok',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        expect(sh).toContain('IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"');
+    });
+
+    test('check-dolphin-plugin.py compiles and speaks plugin-ok / plugin-bad', () => {
+        const script = path.join(root, 'packaging', 'linux', 'check-dolphin-plugin.py');
+        const cache = mkdtempSync(path.join(tmpdir(), 'pycache-'));
+        try {
+            const res = Bun.spawnSync(['python3', '-m', 'py_compile', script], {
+                env: { ...process.env, PYTHONPYCACHEPREFIX: cache },
+            });
+            expect(res.exitCode).toBe(0);
+        } finally {
+            rmSync(cache, { recursive: true, force: true });
+        }
+        const src = read('packaging/linux/check-dolphin-plugin.py');
+        for (const part of ['QPluginLoader', 'PluginsPath', 'inherits("KOverlayIconPlugin")', 'plugin-ok: ', 'plugin-bad: ']) {
+            expect(src).toContain(part);
+        }
     });
 });
