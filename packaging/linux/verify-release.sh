@@ -300,7 +300,8 @@ APPIMAGE_USER_SCRIPT='
 set -u
 cd "$HOME" || exit 1
 "/pkgs/$APPIMAGE_FILE" --appimage-extract >"$HOME/extract.log" 2>&1 || { tail -5 "$HOME/extract.log"; echo "extracting the AppImage failed"; exit 1; }
-APPIMAGE=/pkgs/$APPIMAGE_FILE sh squashfs-root/AppRun --version 2>&1 | head -1 | sed "s/^/app: /"
+APPIMAGE=/pkgs/$APPIMAGE_FILE sh squashfs-root/AppRun --version 2>"$HOME/version.err" | head -1 | sed "s/^/app: /"
+sed "s/^/app-stderr: /" "$HOME/version.err"
 for f in "$HOME/$USER_PLUGIN_REL" "$HOME/$USER_SCRIPT_REL"; do
   if [ -f "$f" ]; then echo "installed: $f"; else echo "not-installed: $f"; fi
 done

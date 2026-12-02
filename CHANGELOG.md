@@ -16,7 +16,7 @@ pre-release.
 
 ### Added
 
-- Dolphin on KDE Plasma 6 now shows each item's sync status icon, as GNOME Files and Nemo do, with every install: the .deb, .rpm and Arch package and `install.sh --system` once Dolphin restarts; the AppImage and `install.sh --user` after you log out and back in. They add a Plasma login script so Dolphin finds the plugin in `~/.local/lib` (#593).
+- Dolphin on KDE Plasma 6 now shows each item's sync status icon, as GNOME Files and Nemo do, with every install: the .deb, .rpm and Arch package and `install.sh --system` once Dolphin restarts; the AppImage and `install.sh --user` after you log out and back in. They add a Plasma login script so Dolphin finds the plugin in `~/.local/lib` (#593). The plugin needs Qt 6.8 or newer: with an older Qt they skip it (#615).
 - The AppImage now sets up the file managers on each run, pointing at where it is: Dolphin's Proton Drive menu, and the Nemo and Nautilus extensions (status icons and right-click menu) when `nemo-python` or `nautilus-python` is installed. It leaves a package or `install.sh --user` install alone, never replaces a file it didn't write, and the menu and extensions disappear or go quiet if the AppImage is deleted. `<AppImage> --share` and `--tab` now open the app (#554).
 - KDE's Dolphin and Cinnamon's Nemo now have **Always keep on this device**, **Free up space** and **Hide from this computer** in the right-click menu, as GNOME Files does, and **Share…** too (Nemo also has **Copy Link**). Dolphin shows results as desktop notifications, from the new `--notify` option of `protondrive pin`, `free` and `hide`, which now take several paths (#553).
 

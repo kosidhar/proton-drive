@@ -125,17 +125,36 @@ $dir"
   done
 }
 
+# Takes back a --user copy of Dolphin's status icons plugin, and the login script $1 if it is ours (its marker line)
+take_back_user_plugin() {
+  rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  if [ "$(head -n 1 "$1" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
+    rm -f "$1"
+  fi
+}
+
 # Dolphin's status icons plugin (#593). $1 is where this install found the plugin, $2 the login script.
 # --system: into Qt's own plugin folder. --user: into ~/.local/lib/qt6/plugins, and a Plasma login script adds that
 # folder to QT_PLUGIN_PATH. When a package already has the plugin, a user copy would shadow it (the user folder
-# comes first), so it and our login script are taken back instead.
+# comes first), so it and our login script are taken back instead. So are they on a Qt too old to load the plugin.
 install_dolphin_plugin() {
-  local src="$1" login="$2" plugin_dir dir installed="" script was_there
+  local src="$1" login="$2" plugin_dir dir installed="" script was_there core
   [ -f "$src" ] || return 0
   plugin_dir="$(qt6_plugin_dirs)"
   if [ -z "$plugin_dir" ]; then
     echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
     echo "    Run this again after installing Dolphin to add them."
+    return 0
+  fi
+  script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
+  # Qt tags its symbols with the minor version that added them, and the plugin needs Qt 6.8's (#615): a Qt 6 without
+  # that tag is older. One with no tags at all, or whose library isn't next to its plugin folder, gets the benefit of
+  # the doubt.
+  core="${plugin_dir%%$'\n'*}"
+  core="${core%/qt6/plugins}/libQt6Core.so.6"
+  if [ -f "$core" ] && grep -qaF 'Qt_6.0' "$core" && ! grep -qaF 'Qt_6.8' "$core"; then
+    echo "    This Qt is older than 6.8, so Dolphin's status icons were skipped"
+    [ "$MODE" = "system" ] || take_back_user_plugin "$script"
     return 0
   fi
   if [ "$MODE" = "system" ]; then
@@ -144,7 +163,6 @@ install_dolphin_plugin() {
     echo "    Dolphin's status icons: $plugin_dir/kf6/overlayicon/protondrive_overlay.so"
     return 0
   fi
-  script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
   while IFS= read -r dir; do
     if [ -f "$dir/kf6/overlayicon/protondrive_overlay.so" ]; then
       installed="$dir"
@@ -152,10 +170,7 @@ install_dolphin_plugin() {
     fi
   done <<< "$plugin_dir"
   if [ -n "$installed" ]; then
-    rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
-    if [ "$(head -n 1 "$script" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
-      rm -f "$script"
-    fi
+    take_back_user_plugin "$script"
     echo "    Dolphin's status icons: already installed in $installed/kf6/overlayicon"
     return 0
   fi

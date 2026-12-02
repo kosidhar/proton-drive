@@ -111,8 +111,10 @@ rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop
    ~/.local/share/nemo-python/extensions/proton_drive_nemo.py \
    ~/.local/share/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg \
    ~/.local/share/proton-drive-ubuntu/appimage \
-   ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
-   "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
+   ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
+# Dolphin's login script, unless you've edited its first line
+f="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
+if [ "$(head -n 1 "$f" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then rm -f "$f"; fi
 update-mime-database ~/.local/share/mime
 ```
 

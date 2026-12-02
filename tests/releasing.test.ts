@@ -219,7 +219,7 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
         const sh = read('packaging/linux/verify-release.sh');
         for (const part of [
             'useradd -m',
-            'su ',
+            'su "$USER_NAME" -c "$USER_SCRIPT"',
             './install.sh --user',
             'Dolphin shows them after you log out and back in.',
             '.config/plasma-workspace/env/protondrive-qt-plugins.sh',
@@ -228,7 +228,19 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
         ]) {
             expect(sh).toContain(part);
         }
-        expect(sh).toContain('(tarball --user)');
+        // The step's own checks, from its heading to the AppImage's: Qt loads the user's copy, and the
+        // uninstall succeeds and removes both files
+        const start = sh.indexOf('as a user (tarball --user)...');
+        const step = sh.slice(start, sh.indexOf('as a user (AppImage)...'));
+        expect(start).toBeGreaterThan(-1);
+        for (const check of [
+            'grep -qx "plugin-ok: $USER_PLUGIN_EXPECTED" <<<"$out"',
+            'grep -qx "uninstall: exit 0" <<<"$out"',
+            'grep -qx "removed: $USER_PLUGIN_EXPECTED" <<<"$out"',
+            'grep -qx "removed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out"',
+        ]) {
+            expect(step).toContain(check);
+        }
     });
 
     test("verify-release.sh runs the AppImage's AppRun in Debian 13 as a user (#593)", () => {
@@ -241,6 +253,9 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
         ]) {
             expect(sh).toContain(part);
         }
+        // The version is the first line of stdout alone: a warning on stderr can't take its place (#615)
+        expect(sh).toContain('squashfs-root/AppRun --version 2>"$HOME/version.err" | head -1 | sed "s/^/app: /"');
+        expect(sh).not.toMatch(/AppRun --version 2>&1/);
         // Every checker run keeps its `|| true`, and none is bare
         expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
         expect(sh).not.toMatch(/python3 \/check-dolphin-plugin\.py(?! \|\| true)/);
