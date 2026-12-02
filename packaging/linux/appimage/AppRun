@@ -37,11 +37,11 @@ integrate_file_managers() {
   # The record is only a hint: a file is taken back only if it is a path this AppImage writes, with no
   # symlink from the data folder down to it, and its content is still the AppImage's own copy.
   take_back() { # file, the AppImage's copy, and the folder where the symlink check stops ($data)
-    q="$1"
+    tq="$1"
     stop="${3:-$data}"
-    while [ "$q" != "$stop" ] && [ -n "$q" ] && [ "$q" != / ]; do
-      [ -L "$q" ] && return 0
-      q="${q%/*}"
+    while [ "$tq" != "$stop" ] && [ -n "$tq" ] && [ "$tq" != / ]; do
+      [ -L "$tq" ] && return 0
+      tq="${tq%/*}"
     done
     if [ -n "$2" ]; then
       [ -f "$1" ] && cmp -s "$2" "$1" && rm -f "$1"
@@ -169,8 +169,9 @@ $1"; }
         elif own_put "$ap" "$qp" 644; then
           fresh=1
           [ -e "$qs" ] && fresh=
-          if own_put "$as" "$qs" 644 && [ -n "$fresh" ] && command -v notify-send >/dev/null; then
-            notify-send --app-name="Proton Drive" -- "Dolphin's sync status icons" "Dolphin shows them after you log out and back in."
+          if own_put "$as" "$qs" 644 && [ -n "$fresh" ] && [ "${KDE_SESSION_VERSION-}" = 6 ] && command -v notify-send >/dev/null; then
+            # In the background: a notification server that isn't up yet must not hold the app's start
+            notify-send --app-name="Proton Drive" -- "Dolphin's sync status icons" "Dolphin shows them after you log out and back in." >/dev/null 2>&1 &
           fi
         fi
       fi

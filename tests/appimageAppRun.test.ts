@@ -132,6 +132,7 @@ function fakeAppDir(): Env {
 function run(env: Env, args: string[], extra: Record<string, string> = {}) {
     const e: Record<string, string> = {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
+        KDE_SESSION_VERSION: '6',
         HOME: env.home,
         XDG_DATA_HOME: env.data,
         PROTONDRIVE_HOST_ROOT: env.host,
@@ -206,6 +207,17 @@ const NOTIFY =
     `notify:--app-name=Proton Drive -- Dolphin's sync status icons ` +
     'Dolphin shows them after you log out and back in.';
 const notifyLines = (env: Env) => callLines(env).filter((l) => l.startsWith('notify:'));
+// AppRun sends the notification in the background: wait for it, or give a stray one time to show up
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function notified(env: Env) {
+    for (let i = 0; i < 100 && notifyLines(env).length === 0; i++) await sleep(50);
+    await sleep(100);
+    return notifyLines(env);
+}
+async function quiet(env: Env) {
+    await sleep(500);
+    return notifyLines(env);
+}
 const callLines = (env: Env) =>
     existsSync(env.calls) ? readFileSync(env.calls, 'utf8').trim().split('\n') : [];
 
@@ -546,7 +558,7 @@ describe('AppImage AppRun', () => {
         expect(readFileSync(extPath(env, NEMO), 'utf8')).toBe("# somebody else's\n");
     });
 
-    test('(s) Dolphin\'s status icons: the plugin and the login script, once, with one notification', () => {
+    test('(s) Dolphin\'s status icons: the plugin and the login script, once, with one notification', async () => {
         const env = fakeAppDir();
         withKf6(env);
         const ai = appImage();
@@ -557,18 +569,18 @@ describe('AppImage AppRun', () => {
         const lines = readFileSync(recordPath(env), 'utf8').trim().split('\n');
         expect(lines).toContain(pluginPath(env));
         expect(lines).toContain(scriptPath(env));
-        expect(notifyLines(env)).toEqual([NOTIFY]);
+        expect(await notified(env)).toEqual([NOTIFY]);
 
         const record = readFileSync(recordPath(env), 'utf8');
         const plugin = readFileSync(pluginPath(env));
         run(env, [], { APPIMAGE: ai });
-        expect(notifyLines(env)).toEqual([NOTIFY]);
+        expect(await notified(env)).toEqual([NOTIFY]);
         expect(readFileSync(recordPath(env), 'utf8')).toBe(record);
         expect(readFileSync(pluginPath(env))).toEqual(plugin);
         expect(readFileSync(scriptPath(env))).toEqual(staged(env, `share/protondrive/${QT_SCRIPT}`));
     });
 
-    test('(s) the login script goes under XDG_CONFIG_HOME when it is set', () => {
+    test('(s) the login script goes under XDG_CONFIG_HOME when it is set', async () => {
         const env = fakeAppDir();
         withKf6(env);
         const config = path.join(tmp(), 'cfg');
@@ -576,29 +588,57 @@ describe('AppImage AppRun', () => {
         expect(existsSync(scriptPath(env, config))).toBe(true);
         expect(existsSync(scriptPath(env))).toBe(false);
         expect(readFileSync(recordPath(env), 'utf8')).toContain(scriptPath(env, config));
-        expect(notifyLines(env)).toEqual([NOTIFY]);
+        expect(await notified(env)).toEqual([NOTIFY]);
     });
 
-    test('(s2) without KF6 neither file is written and nothing is announced', () => {
+    for (const version of [undefined, '5']) {
+        test(`(s1) outside a Plasma 6 session (KDE_SESSION_VERSION=${version}) both files are written, with no notification`, async () => {
+            const env = fakeAppDir();
+            withKf6(env);
+            const e: Record<string, string> = { APPIMAGE: appImage() };
+            if (version === undefined) {
+                // a Plasma 6 session is the default of run(); here there is no session version at all
+                const p = Bun.spawnSync(['sh', path.join(env.appDir, 'AppRun')], {
+                    env: {
+                        PATH: process.env.PATH ?? '/usr/bin:/bin',
+                        HOME: env.home,
+                        XDG_DATA_HOME: env.data,
+                        PROTONDRIVE_HOST_ROOT: env.host,
+                        XDG_DATA_DIRS: env.sys,
+                        ...e,
+                    },
+                    timeout: 20000,
+                });
+                expect(p.exitCode).toBe(0);
+            } else {
+                run(env, [], { ...e, KDE_SESSION_VERSION: version });
+            }
+            expect(existsSync(pluginPath(env))).toBe(true);
+            expect(existsSync(scriptPath(env))).toBe(true);
+            expect(await quiet(env)).toEqual([]);
+        });
+    }
+
+    test('(s2) without KF6 neither file is written and nothing is announced', async () => {
         const env = fakeAppDir();
         run(env, [], { APPIMAGE: appImage() });
         expect(existsSync(pluginPath(env))).toBe(false);
         expect(existsSync(scriptPath(env))).toBe(false);
-        expect(notifyLines(env)).toEqual([]);
+        expect(await quiet(env)).toEqual([]);
     });
 
     for (const how of ['qt-deb', 'qt-lib64', 'qt-lib'] as const) {
-        test(`(s3) a package's plugin (${how}) means nothing is written on a fresh home`, () => {
+        test(`(s3) a package's plugin (${how}) means nothing is written on a fresh home`, async () => {
             const env = fakeAppDir();
             withKf6(env);
             withPackage(env, how);
             run(env, [], { APPIMAGE: appImage() });
             expect(existsSync(pluginPath(env))).toBe(false);
             expect(existsSync(scriptPath(env))).toBe(false);
-            expect(notifyLines(env)).toEqual([]);
+            expect(await quiet(env)).toEqual([]);
         });
 
-        test(`(s3) a package's plugin (${how}) after an earlier run takes ours back`, () => {
+        test(`(s3) a package's plugin (${how}) after an earlier run takes ours back`, async () => {
             const env = fakeAppDir();
             withKf6(env);
             const ai = appImage();
@@ -611,11 +651,11 @@ describe('AppImage AppRun', () => {
             const record = readFileSync(recordPath(env), 'utf8');
             expect(record).not.toContain(PLUGIN);
             expect(record).not.toContain(QT_SCRIPT);
-            expect(notifyLines(env)).toEqual([NOTIFY]);
+            expect(await notified(env)).toEqual([NOTIFY]);
         });
     }
 
-    test('(s4) a system package takes both back, but keeps an edited script and never follows a symlink', () => {
+    test('(s4) a system package takes both back, but keeps an edited script and never follows a symlink', async () => {
         const env = fakeAppDir();
         withKf6(env);
         const ai = appImage();
@@ -648,14 +688,14 @@ describe('AppImage AppRun', () => {
         expect(existsSync(path.join(real, PLUGIN))).toBe(true);
     });
 
-    test('(s5) a --user install is left alone: nothing written, nothing announced, copies kept', () => {
+    test('(s5) a --user install is left alone: nothing written, nothing announced, copies kept', async () => {
         const fresh = fakeAppDir();
         withKf6(fresh);
         withPackage(fresh, 'userbin');
         run(fresh, [], { APPIMAGE: appImage() });
         expect(existsSync(pluginPath(fresh))).toBe(false);
         expect(existsSync(scriptPath(fresh))).toBe(false);
-        expect(notifyLines(fresh)).toEqual([]);
+        expect(await quiet(fresh)).toEqual([]);
 
         const env = fakeAppDir();
         withKf6(env);
@@ -665,10 +705,10 @@ describe('AppImage AppRun', () => {
         run(env, [], { APPIMAGE: ai });
         expect(readFileSync(pluginPath(env))).toEqual(staged(env, `lib/${PLUGIN_DIR}/${PLUGIN}`));
         expect(existsSync(scriptPath(env))).toBe(true);
-        expect(notifyLines(env)).toEqual([NOTIFY]);
+        expect(await notified(env)).toEqual([NOTIFY]);
     });
 
-    test('(s6) a plasma-workspace/env that is a file still starts the app, with no notification', () => {
+    test('(s6) a plasma-workspace/env that is a file still starts the app, with no notification', async () => {
         const env = fakeAppDir();
         withKf6(env);
         mkdirSync(path.join(env.home, '.config/plasma-workspace'), { recursive: true });
@@ -676,11 +716,11 @@ describe('AppImage AppRun', () => {
         const r = run(env, ['x'], { APPIMAGE: appImage() });
         expect(r.code).toBe(0);
         expect(r.out).toBe('cli:x');
-        expect(notifyLines(env)).toEqual([]);
+        expect(await quiet(env)).toEqual([]);
         expect(readFileSync(path.join(env.home, '.config/plasma-workspace/env'), 'utf8')).toBe('not a folder\n');
     });
 
-    test("(s7) a file the AppImage didn't write is never overwritten, and nothing is announced", () => {
+    test("(s7) a file the AppImage didn't write is never overwritten, and nothing is announced", async () => {
         const ownScript = fakeAppDir();
         withKf6(ownScript);
         mkdirSync(path.dirname(scriptPath(ownScript)), { recursive: true });
@@ -688,7 +728,7 @@ describe('AppImage AppRun', () => {
         run(ownScript, [], { APPIMAGE: appImage() });
         expect(readFileSync(scriptPath(ownScript), 'utf8')).toBe("# the user's own\n");
         expect(readFileSync(recordPath(ownScript), 'utf8')).not.toContain(QT_SCRIPT);
-        expect(notifyLines(ownScript)).toEqual([]);
+        expect(await quiet(ownScript)).toEqual([]);
 
         const ownPlugin = fakeAppDir();
         withKf6(ownPlugin);
@@ -697,7 +737,7 @@ describe('AppImage AppRun', () => {
         run(ownPlugin, [], { APPIMAGE: appImage() });
         expect(readFileSync(pluginPath(ownPlugin), 'utf8')).toBe('their plugin\n');
         expect(existsSync(scriptPath(ownPlugin))).toBe(false);
-        expect(notifyLines(ownPlugin)).toEqual([]);
+        expect(await quiet(ownPlugin)).toEqual([]);
     });
 
     test("(q) every Exec of the AppImage's Dolphin menu runs the AppImage", () => {
