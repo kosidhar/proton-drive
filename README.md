@@ -62,7 +62,7 @@ and a Proton account with Drive. Download your package from the
 | Ubuntu, Debian, Mint, Pop!_OS | `.deb` | `sudo apt install ./kosidhar-protondrive-<version>-linux-amd64.deb` |
 | Fedora | `.rpm` | `sudo dnf install ./kosidhar-protondrive-<version>-linux-x86_64.rpm` |
 | Arch, Manjaro | `.tar.gz` | `makepkg -si` with that release's PKGBUILD ([how](docs/INSTALL.md#arch-linux-and-manjaro)) |
-| AppImage | The same as the package for your desktop: on first run it sets up Dolphin's menu, and the Files and Nemo extensions when `nautilus-python` or `nemo-python` is installed (see [INSTALL](docs/INSTALL.md#appimage-any-distribution-nothing-to-install)) |
+| AppImage | The same as the package for your desktop: on first run it sets up Dolphin's menu and, on Plasma 6, its status icons, and the Files and Nemo extensions when `nautilus-python` or `nemo-python` is installed (see [INSTALL](docs/INSTALL.md#appimage-any-distribution-nothing-to-install)) |
 | Anything else | `.AppImage` | `chmod +x` it, then run it |
 | Anything else, installed | `.tar.gz` | `./install.sh --user` from the extracted folder |
 
@@ -70,7 +70,8 @@ Then open **Proton Drive** from your app menu and sign in. Restart Files once (`
 so it shows the status icons and the right-click menu. From then on, Proton Drive starts when you log in.
 
 The `.deb` and `.rpm` also install what the Files integration and the tray icon need. The tarball doesn't, and the
-AppImage has no Files integration: [docs/INSTALL.md](docs/INSTALL.md) says what to add.
+AppImage only adds the Files and Nemo extensions when `nautilus-python` or `nemo-python` is installed:
+[docs/INSTALL.md](docs/INSTALL.md) says what to add.
 
 The install guide also covers each package in detail, and how to uninstall safely.
 

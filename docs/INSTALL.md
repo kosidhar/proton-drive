@@ -63,7 +63,8 @@ You have two options on immutable Fedora desktops:
   and reboot. On Plasma 6 (Kinoite, KDE Bazzite), Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
 - **Run the [AppImage](#appimage-any-distribution-nothing-to-install):** no package layering or reboot needed. On first
   run it sets up Dolphin's right-click menu (and the GNOME Files or Nemo extension if `nautilus-python` or `nemo-python`
-  is already installed) plus the Proton Docs and Sheets open handler.
+  is already installed) plus the Proton Docs and Sheets open handler. On Plasma 6 it also adds Dolphin's sync status
+  icons, shown after you log out and back in.
 
 ## Arch Linux and Manjaro
 
@@ -78,7 +79,7 @@ chmod +x kosidhar-protondrive-<version>-linux-x86_64.AppImage
 ./kosidhar-protondrive-<version>-linux-x86_64.AppImage
 ```
 
-Each time it runs, the AppImage sets up, under `~/.local/share` and pointing at where the AppImage is now:
+Each time it runs, the AppImage sets up the following, pointing at where the AppImage is now (all under `~/.local/share`, except the Dolphin status icons):
 - the Proton Docs and Sheets file types and an open handler, so the `.protondoc` and `.protonsheet` files open in
   your browser;
 - the Proton Drive submenu of KDE's Dolphin (keep, free up space, hide, share, sync);
@@ -93,7 +94,7 @@ Files and Nemo only load extensions when they start, so after the first run quit
 bring them. If you move the AppImage, the next run points everything at the new place. If you delete it, the Dolphin
 menu disappears, the status icons stop showing too, and the Files and Nemo extensions do nothing.
 
-The AppImage and `./install.sh --user` write the same files under `~/.local/share`. With the tarball's
+The AppImage and `./install.sh --user` write the same files, under `~/.local/share`, `~/.local/lib` and `~/.config`. With the tarball's
 `~/.local/bin/protondrive` present, the AppImage leaves those files alone, so the `--user` install wins. With a
 `.deb` or `.rpm` installed (`/usr/bin/protondrive`), the AppImage removes its own copies the next time it runs, but
 only files that are still identical to the ones inside it, so nothing is shown twice. It never replaces a file it
