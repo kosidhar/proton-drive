@@ -115,7 +115,12 @@ function fakeAppDir(): Env {
         path.join(share, 'protondrive', QT_SCRIPT),
     );
     // AppRun puts usr/bin first on PATH, so no test can send a real notification
-    stub(path.join(bin, 'notify-send'), `echo "notify:$*" >> "${calls}"`);
+    // Each argument in brackets, so a change in how they are quoted shows. One write per call: it
+    // runs in the background, next to the other stubs.
+    stub(
+        path.join(bin, 'notify-send'),
+        `out=notify:; for a in "$@"; do out="$out[$a]"; done; printf '%s\\n' "$out" >> "${calls}"`,
+    );
     copyFileSync(APPRUN, path.join(appDir, 'AppRun'));
     chmodSync(path.join(appDir, 'AppRun'), 0o755);
     const home = path.join(root, 'home');
@@ -181,6 +186,13 @@ function withKf6(env: Env): void {
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'libKF6KIOCore.so.6'), '');
 }
+/** Pretends the host's Qt is 6.<minor>: Qt tags its symbols with the minor version that added them (#615). */
+function withQtCore(env: Env, minor: number): void {
+    const dir = path.join(env.host, 'usr/lib/x86_64-linux-gnu');
+    mkdirSync(dir, { recursive: true });
+    const tags = Array.from({ length: minor + 1 }, (_, i) => `Qt_6.${i}\0`).join('');
+    writeFileSync(path.join(dir, 'libQt6Core.so.6'), `\x7fELF\0${tags}`);
+}
 /** Pretends a package or `install.sh --user` is installed. */
 function withPackage(
     env: Env,
@@ -204,8 +216,8 @@ const scriptPath = (env: Env, config?: string) =>
     path.join(config ?? path.join(env.home, '.config'), 'plasma-workspace/env', QT_SCRIPT);
 const staged = (env: Env, rel: string) => readFileSync(path.join(env.appDir, 'usr', rel));
 const NOTIFY =
-    `notify:--app-name=Proton Drive -- Dolphin's sync status icons ` +
-    'Dolphin shows them after you log out and back in.';
+    `notify:[--app-name=Proton Drive][--][Dolphin's sync status icons]` +
+    '[Dolphin shows them after you log out and back in.]';
 const notifyLines = (env: Env) => callLines(env).filter((l) => l.startsWith('notify:'));
 // AppRun sends the notification in the background: wait for it, or give a stray one time to show up
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -625,6 +637,35 @@ describe('AppImage AppRun', () => {
         expect(existsSync(pluginPath(env))).toBe(false);
         expect(existsSync(scriptPath(env))).toBe(false);
         expect(await quiet(env)).toEqual([]);
+    });
+
+    test('(s8) with Qt older than 6.8 neither file is written, and an earlier copy is taken back (#615)', async () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        withQtCore(env, 7);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        expect(await quiet(env)).toEqual([]);
+
+        // Qt 6.8, and a later one that still has the 6.8 tag, get both
+        withQtCore(env, 8);
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath(env))).toBe(true);
+        expect(existsSync(scriptPath(env))).toBe(true);
+        withQtCore(env, 10);
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath(env))).toBe(true);
+
+        // Back to an older Qt: ours are taken back and leave the record
+        withQtCore(env, 7);
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        const record = readFileSync(recordPath(env), 'utf8');
+        expect(record).not.toContain(PLUGIN);
+        expect(record).not.toContain(QT_SCRIPT);
     });
 
     for (const how of ['qt-deb', 'qt-lib64', 'qt-lib'] as const) {

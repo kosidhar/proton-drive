@@ -217,6 +217,46 @@ describe('install.sh --user and Dolphin\'s status icons (#593)', () => {
         }
     });
 
+    test('with Qt older than 6.8 it skips, and takes back an earlier copy (#615)', () => {
+        // Qt tags its symbols with the minor version that added them: the plugin needs the Qt_6.8 tag
+        const qtCore = (host: string, minor: number) =>
+            put(
+                path.join(host, 'usr/lib/libQt6Core.so.6'),
+                '\x7fELF\0' + Array.from({ length: minor + 1 }, (_, i) => `Qt_6.${i}\0`).join(''),
+            );
+        const skipped = "    This Qt is older than 6.8, so Dolphin's status icons were skipped\n";
+        try {
+            const f = build(true);
+            qtCore(f.host, 7);
+            const r = f.run();
+            expect(r.code).toBe(0);
+            expect(r.out).toContain(skipped);
+            expect(existsSync(userPlugin(f.home))).toBe(false);
+            expect(existsSync(userScript(f.home))).toBe(false);
+
+            for (const minor of [8, 10]) {
+                qtCore(f.host, minor);
+                const ok = f.run();
+                expect(ok.code).toBe(0);
+                expect(ok.out).not.toContain(skipped);
+                expect(existsSync(userPlugin(f.home))).toBe(true);
+                expect(existsSync(userScript(f.home))).toBe(true);
+            }
+
+            qtCore(f.host, 7);
+            expect(f.run().out).toContain(skipped);
+            expect(existsSync(userPlugin(f.home))).toBe(false);
+            expect(existsSync(userScript(f.home))).toBe(false);
+
+            // A user's own script at that path stays
+            put(userScript(f.home), 'my own\n');
+            expect(f.run().code).toBe(0);
+            expect(readFileSync(userScript(f.home), 'utf8')).toBe('my own\n');
+        } finally {
+            cleanup();
+        }
+    });
+
     test("a login script that can't be written doesn't stop the install", () => {
         try {
             const f = build(true);

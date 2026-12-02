@@ -147,8 +147,20 @@ $1"; }
   fi
 
   # Dolphin's status icons, where KDE's libraries are here. A packaged plugin makes ours a stale
-  # copy that would come first on QT_PLUGIN_PATH, so then both are taken back. The record is one
-  # path per line: a newline in either folder's name means none of this.
+  # copy that would come first on QT_PLUGIN_PATH, and a Qt older than 6.8 can't load it, so then
+  # both are taken back. The record is one path per line: a newline in either folder's name means
+  # none of this.
+  # Qt tags its symbols with the minor version that added them, and the plugin needs Qt 6.8's
+  # (#615): a Qt 6 without that tag is older. One with no tags at all gets the benefit of the doubt.
+  qt6_too_old() {
+    for f in "$host"/usr/lib/x86_64-linux-gnu/libQt6Core.so.6 "$host"/usr/lib64/libQt6Core.so.6 \
+      "$host"/usr/lib/libQt6Core.so.6 "$host"/usr/local/lib*/libQt6Core.so.6; do
+      [ -e "$f" ] || continue
+      grep -qaF 'Qt_6.0' "$f" && ! grep -qaF 'Qt_6.8' "$f"
+      return
+    done
+    return 1
+  }
   packaged_plugin() {
     for f in "$host"/usr/lib/*-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
       "$host"/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
@@ -162,7 +174,7 @@ $1"; }
 '*) ;;
     *)
       if has_lib 'libKF6KIOCore.so.6' && [ -f "$ap" ] && [ -f "$as" ]; then
-        if packaged_plugin; then
+        if packaged_plugin || qt6_too_old; then
           take_back "$qp" "$ap" "$HOME"
           take_back "$qs" "$as" "$config"
           mine="$(printf '%s\n' "$mine" | grep -vxF -e "$qp" -e "$qs")"
