@@ -178,9 +178,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "$PREFIX/share/kio/servicemenus/protondrive.desktop"
   rm -rf "$PREFIX/share/protondrive"
   # Dolphin's status icons plugin, from every Qt 6 folder it could have gone to (only --system puts it there)
-  for plugin_dir in $(qt6_plugin_dirs); do
-    rm -f "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
-  done
+  if [ "$MODE" = "system" ]; then
+    for plugin_dir in $(qt6_plugin_dirs); do
+      rm -f "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
+    done
+  fi
   # The parentheses matter: without them -delete applies to the last name only (#54)
   find "$PREFIX/share/icons/hicolor" \( -name "io.github.kosidhar.ProtonDrive.*" -o -name "protondrive.*" -o -name "protondrive-tray-*" \) \
     -delete 2>/dev/null || true
