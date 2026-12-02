@@ -58,7 +58,7 @@ and the last one says `Fixes #593`.
 
 1. **A second login in the same boot.** `QT_PLUGIN_PATH` already holds the folder, inherited from systemd. Expected:
    unchanged, never a duplicate entry. Pinned in Task 1, `the login script appends once`.
-2. **A home folder with a space or a `$` in its name** (`/home/John Smith`). Expected: the script and the installer
+2. **A home folder with a space or a `$` in its name** (say `John Smith$`). Expected: the script and the installer
    still name the right folder. Pinned in Task 1, `the login script appends once` and `install.sh --user installs`.
 3. **A package's plugin next to an AppImage or `--user` copy.** The user copy comes first on `QT_PLUGIN_PATH`, so a
    stale one would shadow the package's. Expected: the user copy and the script are taken back. Pinned in Task 1,
