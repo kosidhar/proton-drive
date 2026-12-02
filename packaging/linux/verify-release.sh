@@ -5,12 +5,15 @@
 # checks that no binary needs a glibc newer than 2.35, and that Dolphin's overlay-icon plugin (#593) is in every package
 # where Qt looks for it and that Qt loads it, also from the tarball's `install.sh --user` and the AppImage's AppRun,
 # which install it for one user with a login script. Its Plasma 5 build (#617) gets the same checks in Debian 12, with
-# Qt 5. Run it after package.sh and before publishing (see RELEASING.md).
+# Qt 5. First of all it checks that the release is signed (#523): SHA256SUMS.asc with the release key, and the .rpm,
+# whose signature Fedora's rpm checks. Run it after package.sh and sign-release.sh, before publishing (see RELEASING.md).
 #
 # Needs docker. Pulls the official ubuntu:22.04, debian:12, debian:13 and fedora images and, inside them, packages from their
 # archives.
 #
-# Usage: packaging/linux/verify-release.sh [version]     (default: the version in package.json)
+# Usage: packaging/linux/verify-release.sh [--unsigned] [version]     (default: the version in package.json)
+#   --unsigned                          skip the signature checks, for a development build that isn't signed: the run
+#                                       then ends with "checked, but unsigned: don't publish". Never for a release
 #   IMAGES="ubuntu:22.04 ubuntu:24.04"  to check other images for the .deb
 #   RPM_IMAGES="fedora:44 fedora:45"    to check other images for the .rpm
 #   PLUGIN_DEB_IMAGE="debian:14"        to check Dolphin's plugin from the .deb and the tarball in another image (it needs
@@ -23,7 +26,21 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$ROOT/packaging/linux"
 DIST="$ROOT/dist/release"
 GLIBC_LIMIT=2.35
-VERSION="${1:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/package.json")}"
+# shellcheck source=release-key.sh
+. "$HERE/release-key.sh"
+UNSIGNED=0
+VERSION=""
+for arg in "$@"; do
+  case "$arg" in
+    --unsigned) UNSIGNED=1 ;;
+    -*)
+      echo "error: unknown option $arg" >&2
+      exit 1
+      ;;
+    *) VERSION="$arg" ;;
+  esac
+done
+VERSION="${VERSION:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/package.json")}"
 DEB="kosidhar-protondrive-$VERSION-linux-amd64.deb"
 RPM="kosidhar-protondrive-$VERSION-linux-x86_64.rpm"
 TAR="kosidhar-protondrive-$VERSION-linux-x86_64.tar.gz"
@@ -65,6 +82,14 @@ for pkg in "$DEB" "$RPM" "$TAR" "$APPIMAGE_FILE" "$PKGBUILD_FILE"; do
 done
 
 failed=0
+
+# 0. The release is signed (#523): SHA256SUMS.asc is a valid signature from the pinned release key over SHA256SUMS,
+# which lists exactly this version's files with their checksums. Fedora's rpm checks the .rpm's own signature in step 3
+if [ "$UNSIGNED" = 1 ]; then
+  echo "SKIP signature: --unsigned, so this build can't be published"
+else
+  "$HERE/check-signatures.sh" "$DIST" "$VERSION" || failed=1
+fi
 
 # 1. No binary in the package needs a newer glibc than the release supports. Nor does the Plasma 5 plugin, built in
 # Ubuntu 22.04 for the same systems (#617); the Plasma 6 one is built in Debian 13 for systems that have it
@@ -116,13 +141,15 @@ done
 # 3. In each RPM image: dnf install ./…rpm next to hicolor-icon-theme, shared-mime-info and nautilus-python, which own
 # the shared folders it puts files in, so a folder it wrongly owns conflicts as it would for a user (#548); then it
 # owns no folder but its own, at 0755, every RPM header and 32-bit CPIO payload mode has no stray bits that rpm-ostree
-# rejects (#552), and every program starts and reports this version
+# rejects (#552), and every program starts and reports this version. With the release key imported, rpm -K accepts the
+# .rpm's signature (#523): Fedora's rpm refuses unsigned packages, though dnf skips the check for a local file
 for image in $RPM_IMAGES; do
   echo "==> $image: installing $RPM with dnf..."
-  if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-rpm-modes.py,dst=/check-rpm-modes.py,readonly" -e RPM="$RPM" "$image" bash -c '
+  if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-rpm-modes.py,dst=/check-rpm-modes.py,readonly" --mount "type=bind,src=$HERE/$RELEASE_KEY_FILE,dst=/release-key.asc,readonly" -e RPM="$RPM" -e SIGNED="$((1 - UNSIGNED))" "$image" bash -c '
       set -u
       dnf install -y -q hicolor-icon-theme shared-mime-info nautilus-python >/dev/null 2>&1 || { echo "installing the shared folders owners failed"; exit 1; }
       dnf install -y "/pkgs/$RPM" >/tmp/dnf.log 2>&1 || { grep -iE "conflict|error" /tmp/dnf.log | head -8; exit 1; }
+      if [ "$SIGNED" = 1 ]; then rpm --import /release-key.asc && echo "rpm-K: $(rpm -K "/pkgs/$RPM" 2>&1)"; fi
       rpm -q --qf "[%{FILEMODES:perms} %{FILENAMES}\n]" kosidhar-protondrive | awk "\$1 ~ /^d/ { print \"owns: \" \$1 \" \" \$2 }"
       rpm -qp --nosignature --qf "[mode: %{FILEMODES:octal} %{FILENAMES}\n]" "/pkgs/$RPM"
       rpm2cpio "/pkgs/$RPM" | python3 /check-rpm-modes.py || echo "cpio-bad: CPIO payload mode check failed"
@@ -142,6 +169,15 @@ for image in $RPM_IMAGES; do
   grep -qx "app: protondrive-gui $VERSION" <<<"$out" || ok=0
   grep -q "^helper: " <<<"$out" || ok=0
   if grep -qE "GLIBC_|error while loading shared libraries" <<<"$out"; then ok=0; fi
+  sig_note=""
+  if [ "$UNSIGNED" = 0 ]; then
+    if grep -Fqx "rpm-K: /pkgs/$RPM: digests signatures OK" <<<"$out"; then
+      sig_note=", and rpm accepts its signature"
+    else
+      echo "    rpm doesn't accept the .rpm's signature: $(grep '^rpm-K: ' <<<"$out" || echo "importing the release key failed")"
+      ok=0
+    fi
+  fi
   while read -r mode dir; do
     [ -n "$dir" ] || continue
     case " $OWN_DIRS " in
@@ -170,7 +206,7 @@ for image in $RPM_IMAGES; do
     ok=0
   fi
   if [ "$ok" = 1 ]; then
-    echo "PASS $image: installed with dnf next to the shared folders' owners, owns only its own folders, RPM header ($mode_count) and 32-bit CPIO ($cpio_count) modes are clean for rpm-ostree, and the daemon, the app and the drive helper start"
+    echo "PASS $image: installed with dnf next to the shared folders' owners, owns only its own folders, RPM header ($mode_count) and 32-bit CPIO ($cpio_count) modes are clean for rpm-ostree, and the daemon, the app and the drive helper start$sig_note"
   else
     echo "FAIL $image:"
     failed=1
@@ -468,7 +504,9 @@ else
 fi
 printf '%s\n' "$out" | sed 's/^/    /'
 
-if [ "$failed" = 0 ]; then
+if [ "$failed" = 0 ] && [ "$UNSIGNED" = 1 ]; then
+  echo "==> checked, but unsigned: don't publish $DEB, $RPM, $TAR, $APPIMAGE_FILE or $PKGBUILD_FILE; run packaging/linux/sign-release.sh, then this again without --unsigned"
+elif [ "$failed" = 0 ]; then
   echo "==> $DEB, $RPM, $TAR, $APPIMAGE_FILE and $PKGBUILD_FILE (with Dolphin's plugin) are ready to publish"
 else
   echo "==> do not publish $DEB, $RPM, $TAR, $APPIMAGE_FILE or $PKGBUILD_FILE: see the failures above" >&2

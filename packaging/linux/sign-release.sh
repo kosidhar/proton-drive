@@ -35,7 +35,7 @@ command -v gpg >/dev/null 2>&1 || die "gpg is missing: sudo apt install gnupg"
 gpg --quiet --list-secret-keys "$RELEASE_KEY_FINGERPRINT" >/dev/null 2>&1 \
   || die "the release key $RELEASE_KEY_FINGERPRINT isn't in your keyring"
 key_file_fprs="$(gpg --quiet --with-colons --show-keys "$HERE/$RELEASE_KEY_FILE" 2>/dev/null \
-  | awk -F: '$1 == "pub" { getline; if ($1 == "fpr") print $10 }')"
+  | awk -F: '$1 == "pub" { getline; if ($1 == "fpr") print $10 }' || true)"
 [ "$key_file_fprs" = "$RELEASE_KEY_FINGERPRINT" ] \
   || die "$HERE/$RELEASE_KEY_FILE doesn't match the pinned release key $RELEASE_KEY_FINGERPRINT (release-key.sh)"
 

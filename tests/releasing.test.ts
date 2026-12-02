@@ -356,3 +356,30 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
         });
     });
 });
+
+describe('the release check checks signatures (#523)', () => {
+    const sh = read('packaging/linux/verify-release.sh');
+
+    test('it sources release-key.sh and takes --unsigned next to the version', () => {
+        expect(sh).toMatch(/^\. "\$HERE\/release-key\.sh"$/m);
+        expect(sh).toMatch(/^# Usage: packaging\/linux\/verify-release\.sh \[--unsigned\] \[version\]/m);
+        expect(sh).toMatch(/^\s*--unsigned\) UNSIGNED=1 ;;$/m);
+    });
+
+    test('it checks the signatures unless --unsigned', () => {
+        expect(sh).toContain('"$HERE/check-signatures.sh" "$DIST" "$VERSION" || failed=1');
+        expect(sh).toMatch(/echo "SKIP signature: /);
+    });
+
+    test("Fedora's rpm checks the .rpm's signature with the release key", () => {
+        expect(sh).toContain('dst=/release-key.asc,readonly');
+        expect(sh).toContain('rpm --import /release-key.asc');
+        expect(sh).toContain('rpm -K "/pkgs/$RPM"');
+        expect(sh).toContain('"rpm-K: /pkgs/$RPM: digests signatures OK"');
+    });
+
+    test('an unsigned run ends with a warning, a signed one with ready to publish', () => {
+        expect(sh).toContain("checked, but unsigned: don't publish");
+        expect(sh).toContain('are ready to publish');
+    });
+});

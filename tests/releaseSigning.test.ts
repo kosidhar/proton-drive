@@ -193,6 +193,15 @@ describe('sign-release.sh (#523)', () => {
         expect(rpmsignCalls(release)).toEqual([]);
     });
 
+    test("a missing key file stops it with a message, not silently", () => {
+        const release = makeRelease();
+        rmSync(path.join(release.root, 'packaging/linux', KEY_FILE));
+        const result = release.run('sign-release.sh');
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("doesn't match");
+        expect(rpmsignCalls(release)).toEqual([]);
+    });
+
     test('a missing package stops it before signing', () => {
         const release = makeRelease();
         rmSync(path.join(release.dist, release.files[3]));
@@ -200,5 +209,106 @@ describe('sign-release.sh (#523)', () => {
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain('is missing: run packaging/linux/package.sh first');
         expect(rpmsignCalls(release)).toEqual([]);
+    });
+});
+
+// A release signed by sign-release.sh, and a way to re-sign a changed SHA256SUMS with any key in its keyring
+function signedRelease(opts: { signingSubkey?: boolean } = {}): Release {
+    const release = makeRelease(opts);
+    expect(release.run('sign-release.sh').status).toBe(0);
+    return release;
+}
+function resign(release: Release, fpr = release.fpr): void {
+    const signed = gpg(release.gnupg, ['--batch', '--yes', '--local-user', fpr, '--armor', '--detach-sign', '--output',
+        path.join(release.dist, 'SHA256SUMS.asc'), path.join(release.dist, 'SHA256SUMS')]);
+    expect(signed.status).toBe(0);
+}
+const checkSignatures = (release: Release) => release.run('check-signatures.sh', [release.dist, '9.9.9']);
+const sumsFile = (release: Release): string => path.join(release.dist, 'SHA256SUMS');
+
+describe('check-signatures.sh (#523)', () => {
+    test('passes a release signed with the pinned key', () => {
+        const result = checkSignatures(signedRelease());
+        expect(result.stderr).toBe('');
+        expect(result.stdout).toMatch(/^PASS signature: /m);
+        expect(result.stdout).not.toMatch(/^FAIL/m);
+        expect(result.status).toBe(0);
+    });
+
+    test('fails a package changed after signing', () => {
+        const release = signedRelease();
+        writeFileSync(path.join(release.dist, release.files[0]), 'rebuilt\n', { flag: 'a' });
+        const result = checkSignatures(release);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toMatch(/^FAIL signature: .*kosidhar-protondrive-9\.9\.9-linux-amd64\.deb/m);
+    });
+
+    test('fails a SHA256SUMS changed after signing', () => {
+        const release = signedRelease();
+        const deb = path.join(release.dist, release.files[0]);
+        writeFileSync(deb, 'swapped\n');
+        const sums = readFileSync(sumsFile(release), 'utf8').replace(/^[0-9a-f]{64}(?= {2}kosidhar-protondrive-9\.9\.9-linux-amd64\.deb$)/m, sha256(deb));
+        writeFileSync(sumsFile(release), sums);
+        const result = checkSignatures(release);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toMatch(/^FAIL signature: SHA256SUMS\.asc/m);
+    });
+
+    test('fails a signature from another key', () => {
+        const release = signedRelease();
+        resign(release, makeKey(release.gnupg));
+        const result = checkSignatures(release);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toMatch(/^FAIL signature: SHA256SUMS\.asc/m);
+    });
+
+    test('fails a SHA256SUMS that lists other files', () => {
+        const fewer = signedRelease();
+        writeFileSync(sumsFile(fewer), readFileSync(sumsFile(fewer), 'utf8').replace(/^.* {2}PKGBUILD\n/m, ''));
+        resign(fewer);
+        const more = signedRelease();
+        const old = 'kosidhar-protondrive-0.1.0-linux-amd64.deb';
+        writeFileSync(sumsFile(more), `${sha256(path.join(more.dist, old))}  ${old}\n`, { flag: 'a' });
+        resign(more);
+        for (const release of [fewer, more]) {
+            const result = checkSignatures(release);
+            expect(result.status).toBe(1);
+            expect(result.stdout).toMatch(/^FAIL signature: SHA256SUMS must list /m);
+        }
+    });
+
+    test('fails, without aborting, when SHA256SUMS.asc is missing', () => {
+        const release = signedRelease();
+        rmSync(path.join(release.dist, 'SHA256SUMS.asc'));
+        const result = checkSignatures(release);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toMatch(/^FAIL signature: SHA256SUMS\.asc/m);
+        expect(result.stderr).toBe('');
+    });
+
+    test("fails when the release's copy of the key differs from the repository's", () => {
+        const release = signedRelease();
+        const other = makeKey(release.gnupg);
+        writeFileSync(path.join(release.dist, KEY_FILE), gpg(release.gnupg, ['--armor', '--export', other]).stdout);
+        const result = checkSignatures(release);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toMatch(/^FAIL signature: .*kosidhar-protondrive-release-key\.asc/m);
+    });
+
+    test("fails when the repository's key file isn't the pinned key", () => {
+        const release = signedRelease();
+        const other = makeKey(release.gnupg);
+        const exported = gpg(release.gnupg, ['--armor', '--export', other]).stdout;
+        writeFileSync(path.join(release.root, 'packaging/linux', KEY_FILE), exported);
+        writeFileSync(path.join(release.dist, KEY_FILE), exported);
+        const result = checkSignatures(release);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toMatch(/^FAIL signature: .*isn't the pinned release key/m);
+    });
+
+    test("passes a signature from the pinned key's signing subkey", () => {
+        const result = checkSignatures(signedRelease({ signingSubkey: true }));
+        expect(result.stdout).toMatch(/^PASS signature: /m);
+        expect(result.status).toBe(0);
     });
 });
