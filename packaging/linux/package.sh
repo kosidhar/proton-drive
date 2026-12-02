@@ -11,6 +11,7 @@
 # The app (protondrive-gui) and the drive helper (protondrive-vfs) are built in an Ubuntu 22.04 container
 # (build-portable.sh, needs docker), so the packages run on glibc 2.35 and newer: Ubuntu 22.04, Debian 12 and later.
 # The packages declare the newest glibc their binaries need, and the build stops if that is newer than 2.35.
+# They also carry Dolphin's status icons plugin, built in Debian 13 (build-dolphin-plugin.sh, needs docker).
 #
 #   --native             build them on this machine instead, for local testing: they then need this machine's glibc
 #   --allow-newer-glibc  package binaries that need a glibc newer than 2.35 anyway (as a --native build may)
@@ -40,15 +41,15 @@ while [ $# -gt 0 ]; do
     --native) NATIVE=1; shift ;;
     --allow-newer-glibc) ALLOW_NEWER_GLIBC=1; shift ;;
     --formats) FORMATS="$2"; shift 2 ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 ARCH="$(uname -m)"
 case "$ARCH" in
-  x86_64) DEB_ARCH=amd64; NFPM_BIN_ARCH=x86_64 ;;
-  aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64; NFPM_BIN_ARCH=arm64 ;;
+  x86_64) DEB_ARCH=amd64; DEB_MULTIARCH=x86_64-linux-gnu; NFPM_BIN_ARCH=x86_64 ;;
+  aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64; DEB_MULTIARCH=aarch64-linux-gnu; NFPM_BIN_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
 
@@ -76,10 +77,24 @@ if [ "$SKIP_BUILD" = 0 ]; then
     echo "==> Building virtual drive helper (protondrive-vfs) on this machine..."
     (cd "$ROOT/native-vfs" && cargo build --release)
     install -Dm755 "$ROOT/native-vfs/target/release/protondrive-vfs" "$ROOT/release/protondrive-vfs"
+    echo "==> Building Dolphin's status icons plugin on this machine..."
+    "$HERE/build-dolphin-plugin.sh" --native
   else
     echo "==> Building native Rust desktop GUI and virtual drive helper for glibc $GLIBC_LIMIT..."
     "$HERE/build-portable.sh"
+    echo "==> Building Dolphin's status icons plugin in Debian 13..."
+    "$HERE/build-dolphin-plugin.sh"
   fi
+fi
+
+# Dolphin's status icons plugin: a release build always has it, a --native one only where KF6 KIO's headers are
+PLUGIN="$ROOT/release/protondrive_overlay.so"
+if [ ! -f "$PLUGIN" ]; then
+  if [ "$NATIVE" = 0 ]; then
+    echo "error: release/protondrive_overlay.so is missing: build without --skip-build" >&2
+    exit 1
+  fi
+  echo "warning: release/protondrive_overlay.so is missing, so the packages have no Dolphin status icons" >&2
 fi
 
 WORK="$CARGO_TARGET_DIR/linux-package"
@@ -92,6 +107,11 @@ install -Dm755 "$ROOT/release/protondrive" "$STAGE/usr/bin/protondrive"
 install -Dm755 "$ROOT/release/protondrive-gui" "$STAGE/usr/bin/protondrive-gui"
 install -Dm755 "$ROOT/release/protondrive-vfs" "$STAGE/usr/bin/protondrive-vfs"
 strip "$STAGE/usr/bin/protondrive-gui" "$STAGE/usr/bin/protondrive-vfs" 2>/dev/null || true
+# Not part of the glibc check below: a Qt plugin, built in Debian 13 for Dolphin on the same system
+if [ -f "$PLUGIN" ]; then
+  install -Dm644 "$PLUGIN" "$STAGE/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  strip --strip-unneeded "$STAGE/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so" 2>/dev/null || true
+fi
 
 # The packages declare the newest glibc any of their binaries needs (nfpm.yaml), which must not pass $GLIBC_LIMIT
 GLIBC_MIN="$("$HERE/glibc-min.sh" "$STAGE/usr/bin/protondrive" "$STAGE/usr/bin/protondrive-gui" "$STAGE/usr/bin/protondrive-vfs")"
@@ -197,7 +217,7 @@ if has deb || has rpm; then
 
   export VERSION
   export NFPM_ARCH="$DEB_ARCH"
-  "$HERE/nfpm-contents.sh" "$STAGE" > "$WORK/contents.yaml"
+  "$HERE/nfpm-contents.sh" "$STAGE" "$DEB_MULTIARCH" > "$WORK/contents.yaml"
   sed "s|\${STAGE}|$STAGE|g" "$HERE/nfpm.yaml" \
     | awk -v list="$WORK/contents.yaml" '/# @STAGED_CONTENTS@/ { while ((getline line < list) > 0) print line; next } { print }' \
     > "$WORK/nfpm.yaml"

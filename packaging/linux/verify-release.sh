@@ -2,14 +2,17 @@
 # Check a release's .deb and .rpm the way users install them (#510, #548): in clean Ubuntu 22.04 and Debian 12
 # containers, `apt install ./…deb`; in Fedora, `dnf install ./…rpm` next to the packages that own the shared folders it
 # puts files in, and check it owns no folder but its own. Then start the daemon, the app and the drive helper. Also
-# checks that no binary needs a glibc newer than 2.35. Run it after package.sh and before publishing (see RELEASING.md).
+# checks that no binary needs a glibc newer than 2.35, and that Dolphin's overlay-icon plugin (#593) is in every package
+# where Qt looks for it and that Qt loads it. Run it after package.sh and before publishing (see RELEASING.md).
 #
-# Needs docker. Pulls the official ubuntu:22.04, debian:12 and fedora images and, inside them, packages from their
+# Needs docker. Pulls the official ubuntu:22.04, debian:12, debian:13 and fedora images and, inside them, packages from their
 # archives.
 #
 # Usage: packaging/linux/verify-release.sh [version]     (default: the version in package.json)
 #   IMAGES="ubuntu:22.04 ubuntu:24.04"  to check other images for the .deb
 #   RPM_IMAGES="fedora:44 fedora:45"    to check other images for the .rpm
+#   PLUGIN_DEB_IMAGE="debian:14"        to check Dolphin's plugin from the .deb and the tarball in another image (it needs
+#                                       Qt 6.8+ and KDE Frameworks 6, so not Ubuntu 22.04 or Debian 12)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,6 +26,12 @@ TAR="kosidhar-protondrive-$VERSION-linux-x86_64.tar.gz"
 PKGBUILD_FILE="PKGBUILD"
 IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"
 RPM_IMAGES="${RPM_IMAGES:-fedora:latest}"
+PLUGIN_DEB_IMAGE="${PLUGIN_DEB_IMAGE:-debian:13}"
+TAR_DIR="kosidhar-protondrive-$VERSION-linux-x86_64"
+PLUGIN_TAR_PATH="$TAR_DIR/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+PLUGIN_DEB_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
+PLUGIN_RPM_PATH=/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so
+SKIP_LINE="Qt 6 isn't installed, so Dolphin's status icons were skipped"
 # The only folders the packages may own, at 0755 (#548): every other folder belongs to the system or another package
 OWN_DIRS="/usr/share/protondrive /usr/share/protondrive/tray /usr/share/licenses/kosidhar-protondrive"
 
@@ -170,8 +179,91 @@ else
   failed=1
 fi
 
+# 5. Dolphin's overlay-icon plugin (#593): in the tarball; in the .deb and the .rpm at the one folder Qt looks in, and
+# Qt loads it; and the tarball's `install.sh --system` skips it without Qt, installs it with Qt, and uninstalls it
+echo "==> $TAR: looking for Dolphin's plugin..."
+# List first: `tar | grep -q` under pipefail fails when grep quits early and tar dies of SIGPIPE. Inside the `if`, a
+# missing or corrupt tarball is a FAIL here, not an abort of the whole script. The checker's own exit is ignored in each
+# container (`|| true`): a plugin-bad must reach the "Qt must load it" message, and only plugin-ok passes.
+if tar_listing="$(tar -tzf "$DIST/$TAR")" && grep -Fqx "$PLUGIN_TAR_PATH" <<<"$tar_listing"; then
+  echo "PASS tarball: has $PLUGIN_TAR_PATH"
+else
+  echo "FAIL tarball: $TAR can't be listed or $PLUGIN_TAR_PATH is missing"
+  failed=1
+fi
+
+echo "==> $PLUGIN_DEB_IMAGE: installing $DEB with PyQt6 and KIOCore, to load Dolphin's plugin..."
+if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" -e DEBIAN_FRONTEND=noninteractive "$PLUGIN_DEB_IMAGE" bash -c "
+    set -u
+    apt-get update -qq >/dev/null 2>&1 || { echo 'apt-get update failed'; exit 1; }
+    apt-get install -y -qq /pkgs/$DEB python3-pyqt6 libkf6kiocore6 >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
+    dpkg -L kosidhar-protondrive | grep '/protondrive_overlay\.so\$' | sed 's/^/plugin-file: /'
+    python3 /check-dolphin-plugin.py || true
+  " 2>&1)"; then
+  files="$(sed -n 's/^plugin-file: //p' <<<"$out")"
+  if [ "$files" = "$PLUGIN_DEB_PATH" ] && grep -q "^plugin-ok: " <<<"$out"; then
+    echo "PASS $PLUGIN_DEB_IMAGE: the .deb installs Dolphin's plugin at $PLUGIN_DEB_PATH, and Qt loads it"
+  else
+    echo "FAIL $PLUGIN_DEB_IMAGE: the .deb must hold Dolphin's plugin at $PLUGIN_DEB_PATH only, and Qt must load it:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_DEB_IMAGE: installing the .deb with PyQt6 and KIOCore failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+echo "==> $PLUGIN_DEB_IMAGE: running the tarball's install.sh --system..."
+if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" -e DEBIAN_FRONTEND=noninteractive "$PLUGIN_DEB_IMAGE" bash -c "
+    set -u
+    tar -xzf /pkgs/$TAR -C /tmp || { echo 'extracting the tarball failed'; exit 1; }
+    cd /tmp/$TAR_DIR || exit 1
+    if first=\$(./install.sh --system 2>&1); then echo \"no-qt: exit 0\"; else echo \"no-qt: exit \$?\"; fi
+    printf '%s\n' \"\$first\" | sed 's/^/no-qt-out: /'
+    apt-get update -qq >/dev/null 2>&1 || { echo 'apt-get update failed'; exit 1; }
+    apt-get install -y -qq python3-pyqt6 libkf6kiocore6 >/tmp/apt.log 2>&1 || { tail -5 /tmp/apt.log; exit 1; }
+    ./install.sh --system >/tmp/install.log 2>&1 || { tail -5 /tmp/install.log; echo 'install.sh --system failed'; exit 1; }
+    python3 /check-dolphin-plugin.py || true
+    ./install.sh --system --uninstall >/tmp/uninstall.log 2>&1 || { tail -5 /tmp/uninstall.log; echo 'install.sh --system --uninstall failed'; exit 1; }
+    if [ ! -e $PLUGIN_DEB_PATH ]; then echo plugin-removed; fi
+  " 2>&1)"; then
+  if grep -qx "no-qt: exit 0" <<<"$out" && grep -Fq "$SKIP_LINE" <<<"$out" \
+    && grep -q "^plugin-ok: " <<<"$out" && grep -qx "plugin-removed" <<<"$out"; then
+    echo "PASS $PLUGIN_DEB_IMAGE: install.sh --system skips Dolphin's plugin without Qt, installs it with Qt, and --uninstall removes it"
+  else
+    echo "FAIL $PLUGIN_DEB_IMAGE: install.sh --system must skip the plugin without Qt (exit 0, \"$SKIP_LINE\"), install it where Qt loads it, and --uninstall must remove it:"
+    failed=1
+  fi
+else
+  echo "FAIL $PLUGIN_DEB_IMAGE: running the tarball's installer failed:"
+  failed=1
+fi
+printf '%s\n' "$out" | sed 's/^/    /'
+
+for image in $RPM_IMAGES; do
+  echo "==> $image: installing $RPM with PyQt6 and KIOCore, to load Dolphin's plugin..."
+  if out="$(docker run --rm --mount "type=bind,src=$DIST,dst=/pkgs,readonly" --mount "type=bind,src=$HERE/check-dolphin-plugin.py,dst=/check-dolphin-plugin.py,readonly" -e RPM="$RPM" "$image" bash -c '
+      set -u
+      dnf install -y "/pkgs/$RPM" python3-pyqt6 "libKF6KIOCore.so.6()(64bit)" >/tmp/dnf.log 2>&1 || { grep -iE "conflict|error|no match" /tmp/dnf.log | head -8; exit 1; }
+      rpm -ql kosidhar-protondrive | grep "/protondrive_overlay\.so\$" | sed "s/^/plugin-file: /"
+      python3 /check-dolphin-plugin.py || true
+    ' 2>&1)"; then
+    files="$(sed -n 's/^plugin-file: //p' <<<"$out")"
+    if [ "$files" = "$PLUGIN_RPM_PATH" ] && grep -q "^plugin-ok: " <<<"$out"; then
+      echo "PASS $image: the .rpm installs Dolphin's plugin at $PLUGIN_RPM_PATH, and Qt loads it"
+    else
+      echo "FAIL $image: the .rpm must hold Dolphin's plugin at $PLUGIN_RPM_PATH only, and Qt must load it:"
+      failed=1
+    fi
+  else
+    echo "FAIL $image: installing the .rpm with PyQt6 and KIOCore failed:"
+    failed=1
+  fi
+  printf '%s\n' "$out" | sed 's/^/    /'
+done
+
 if [ "$failed" = 0 ]; then
-  echo "==> $DEB, $RPM, $TAR and $PKGBUILD_FILE are ready to publish"
+  echo "==> $DEB, $RPM, $TAR and $PKGBUILD_FILE (with Dolphin's plugin) are ready to publish"
 else
   echo "==> do not publish $DEB, $RPM, $TAR or $PKGBUILD_FILE: see the failures above" >&2
 fi

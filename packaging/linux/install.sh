@@ -98,6 +98,49 @@ warn_about_store() {
 WARNING
 }
 
+# The folders Qt 6 loads plugins from, one per line, most likely first (what qtpaths6 says, then the usual places),
+# without repeats. Nothing is printed when there is no Qt 6. Dolphin's status icons plugin goes in the first one.
+qt6_plugin_dirs() {
+  local seen="" tool dir
+  local -a candidates=()
+  for tool in qtpaths6 qtpaths-qt6; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    dir="$("$tool" --query QT_INSTALL_PLUGINS 2>/dev/null)" || continue
+    case "$dir" in /*) candidates+=("$dir") ;; esac
+  done
+  # This machine's own architecture first: with a foreign one's Qt installed too, the glob would sort it ahead
+  candidates+=("/usr/lib/$(uname -m)-linux-gnu/qt6/plugins" /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins)
+  for dir in "${candidates[@]}"; do
+    [ -d "$dir" ] || continue
+    case "
+$seen
+" in *"
+$dir
+"*) continue ;; esac
+    seen="$seen
+$dir"
+    echo "$dir"
+  done
+}
+
+# Dolphin's status icons plugin (#593): system installs only, into Qt's own plugin folder, and only when the tarball or
+# the source tree has it. $1 is where this install found it.
+install_dolphin_plugin() {
+  local src="$1" plugin_dir
+  [ -f "$src" ] || return 0
+  if [ "$MODE" = "system" ]; then
+    plugin_dir="$(qt6_plugin_dirs)"
+    plugin_dir="${plugin_dir%%$'\n'*}"
+    if [ -n "$plugin_dir" ]; then
+      install -Dm644 "$src" "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
+      echo "    Dolphin's status icons: $plugin_dir/kf6/overlayicon/protondrive_overlay.so"
+    else
+      echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
+      echo "    Run this again after installing Dolphin to add them."
+    fi
+  fi
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
   echo "==> Uninstalling Proton Drive from $PREFIX..."
   systemctl --user disable --now protondrive.service 2>/dev/null || true
@@ -129,6 +172,12 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py" \
     "$PREFIX/share/kio/servicemenus/protondrive.desktop"
   rm -rf "$PREFIX/share/protondrive"
+  # Dolphin's status icons plugin, from every Qt 6 folder it could have gone to (only --system puts it there)
+  if [ "$MODE" = "system" ]; then
+    for plugin_dir in $(qt6_plugin_dirs); do
+      rm -f "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
+    done
+  fi
   # The parentheses matter: without them -delete applies to the last name only (#54)
   find "$PREFIX/share/icons/hicolor" \( -name "io.github.kosidhar.ProtonDrive.*" -o -name "protondrive.*" -o -name "protondrive-tray-*" \) \
     -delete 2>/dev/null || true
@@ -183,6 +232,7 @@ if [ -d "$SRC_Root/bin" ]; then
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   [ -f "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" ] && \
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg"
+  install_dolphin_plugin "$SRC_Root/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
 else
   install -Dm755 "$SRC_Root/release/protondrive" "$PREFIX/bin/protondrive"
   install -Dm755 "$SRC_Root/release/protondrive-gui" "$PREFIX/bin/protondrive-gui"
@@ -206,6 +256,7 @@ else
   install -Dm644 "$SRC_Root/assets/mimetypes/LICENSE" "$PREFIX/share/licenses/kosidhar-protondrive/LICENSE.proton-file-icons"
   install -Dm644 "$SRC_Root/assets/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   install -Dm644 "$SRC_Root/assets/mimetypes/application-vnd.proton.sheet.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg"
+  install_dolphin_plugin "$SRC_Root/release/protondrive_overlay.so"
 fi
 
 cat > "$SYSTEMD_USER_DIR/protondrive.service" <<EOF

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { lstatSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 // How to release, and how to install on the owner's laptop, written down for any agent (#510)
@@ -57,6 +58,8 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(Bun.spawnSync(['bash', '-n', file]).exitCode).toBe(0);
         const sh = readFileSync(file, 'utf8');
         expect(sh).toContain('IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"');
+        // Under pipefail, `tar -t | grep -q` fails when grep quits early and tar dies of SIGPIPE
+        expect(sh).not.toMatch(/tar -tzf[^\n]*\|\s*grep -\w*q/);
         expect(sh).toContain('apt-get install -y -qq /pkgs/$DEB');
         for (const program of ['protondrive --version', 'protondrive-gui --version', 'protondrive-vfs']) {
             expect(sh).toContain(program);
@@ -140,5 +143,57 @@ describe('the release process is written down for every agent (#510)', () => {
         // Truncated stream (missing TRAILER!!!) and empty archive must also fail
         expect(runChecker(cpioEntry('./usr/bin/protondrive', 0o100755)).exitCode).toBe(1);
         expect(runChecker(cpioEntry('TRAILER!!!', 0)).exitCode).toBe(1);
+    });
+});
+
+describe("the release check proves Dolphin's plugin ships and loads (#593)", () => {
+    test("verify-release.sh checks that each package carries Dolphin's plugin where Qt looks, and that it loads (#593)", () => {
+        const file = path.join(root, 'packaging', 'linux', 'verify-release.sh');
+        expect(Bun.spawnSync(['bash', '-n', file]).exitCode).toBe(0);
+        const sh = read('packaging/linux/verify-release.sh');
+        for (const part of [
+            'PLUGIN_DEB_IMAGE="${PLUGIN_DEB_IMAGE:-debian:13}"',
+            'check-dolphin-plugin.py',
+            '/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            '/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            'lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so',
+            'python3-pyqt6',
+            'libkf6kiocore6',
+            'libKF6KIOCore.so.6()(64bit)',
+            'install.sh --system',
+            'install.sh --system --uninstall',
+            "Qt 6 isn't installed, so Dolphin's status icons were skipped",
+            'plugin-ok',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        expect(sh).toContain('IMAGES="${IMAGES:-ubuntu:22.04 debian:12}"');
+    });
+
+    test("a plugin that won't load reaches the load message, and a bad tarball is a FAIL, not an abort (#593)", () => {
+        const sh = read('packaging/linux/verify-release.sh');
+        // The checker exits 1 on plugin-bad; as the container's last command that would read as "installing failed"
+        expect(sh.match(/^\s*python3 \/check-dolphin-plugin\.py \|\| true$/gm)?.length).toBe(3);
+        expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
+        // A missing or corrupt tarball must print FAIL and set failed=1 rather than abort under set -e
+        expect(sh).not.toMatch(/^tar_listing="\$\(tar -tzf/m);
+        expect(sh).toMatch(/if tar_listing="\$\(tar -tzf "\$DIST\/\$TAR"\)" && grep -Fqx "\$PLUGIN_TAR_PATH" <<<"\$tar_listing"; then/);
+    });
+
+    test('check-dolphin-plugin.py compiles and speaks plugin-ok / plugin-bad', () => {
+        const script = path.join(root, 'packaging', 'linux', 'check-dolphin-plugin.py');
+        const cache = mkdtempSync(path.join(tmpdir(), 'pycache-'));
+        try {
+            const res = Bun.spawnSync(['python3', '-m', 'py_compile', script], {
+                env: { ...process.env, PYTHONPYCACHEPREFIX: cache },
+            });
+            expect(res.exitCode).toBe(0);
+        } finally {
+            rmSync(cache, { recursive: true, force: true });
+        }
+        const src = read('packaging/linux/check-dolphin-plugin.py');
+        for (const part of ['QPluginLoader', 'PluginsPath', 'inherits("KOverlayIconPlugin")', 'plugin-ok: ', 'plugin-bad: ']) {
+            expect(src).toContain(part);
+        }
     });
 });

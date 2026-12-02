@@ -46,6 +46,8 @@ The repo's general rules in `CLAUDE.md` apply too.
    - **Never** pass `--native` or `--allow-newer-glibc` for a release. That builds binaries that only run on very new
      systems (the v0.1.0 problem, #505).
    - The first run builds the container image, which takes several minutes; later runs take seconds.
+   - It also builds Dolphin's status icons plugin in a pinned Debian 13 image (`build-dolphin-plugin.sh`), and tests it
+     there before copying it out.
 5. **Check the packages as a user installs them.**
    ```bash
    packaging/linux/verify-release.sh
@@ -55,6 +57,9 @@ The repo's general rules in `CLAUDE.md` apply too.
      that its RPM header and 32-bit CPIO payload modes are clean for `rpm-ostree`), starts the daemon, the app and the
      drive helper, and checks that the Arch `PKGBUILD` matches this version, lists only `x86_64`, and points to the
      release tarball.
+   - It checks Dolphin's status icons plugin: the tarball lists it; the `.deb` in Debian 13 and the `.rpm` in Fedora
+     install it in Qt's plugin folder, and `QPluginLoader` loads it; and the tarball's `install.sh --system` in Debian
+     13 skips it without Qt, installs it with Qt, and `--uninstall` removes it.
    - It must end with `are ready to publish` and exit 0. If anything says FAIL, stop and fix it; don't publish.
 6. **Checksums,** for this version's files only: `dist/release/` also keeps older builds.
    ```bash

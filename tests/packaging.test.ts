@@ -40,6 +40,7 @@ describe('Arch PKGBUILD package()', () => {
             put(path.join(root, 'share', 'applications', 'x.desktop'));
             symlinkSync('x.desktop', path.join(root, 'share', 'applications', 'link.desktop'));
             put(path.join(root, 'lib', 'systemd', 'user', 'protondrive.service'));
+            put(path.join(root, 'lib', 'qt6', 'plugins', 'kf6', 'overlayicon', 'protondrive_overlay.so'));
             put(path.join(root, 'install.sh'), '#!/bin/sh\n', 0o755);
             mkdirSync(pkgdir, { recursive: true });
 
@@ -59,6 +60,7 @@ describe('Arch PKGBUILD package()', () => {
             expect(lstatSync(link).isSymbolicLink()).toBe(true);
             expect(readlinkSync(link)).toBe('x.desktop');
             expect(existsSync(path.join(usr, 'lib', 'systemd', 'user', 'protondrive.service'))).toBe(true);
+            expect(existsSync(path.join(usr, 'lib', 'qt6', 'plugins', 'kf6', 'overlayicon', 'protondrive_overlay.so'))).toBe(true);
             expect(existsSync(path.join(usr, 'install.sh'))).toBe(false);
             expect(readdirSync(usr).sort()).toEqual(['bin', 'lib', 'share']);
         } finally {
@@ -470,5 +472,209 @@ describe('recommends for the Files extension and the tray (#506)', () => {
         expect(install).toContain('nautilus -q');
         expect(install).toContain('gir1.2-ayatanaappindicator3-0.1');
         expect(install).toContain('AppIndicator and KStatusNotifierItem Support');
+    });
+});
+
+describe("Dolphin's status icons plugin in the packages (#593)", () => {
+    const root = path.join(import.meta.dir, '..');
+    const dir = path.join(root, 'packaging', 'linux');
+    const read = (name: string): string => readFileSync(path.join(dir, name), 'utf8');
+    const BUILD = path.join(dir, 'build-dolphin-plugin.sh');
+
+    test('build-dolphin-plugin.sh builds in the pinned Debian 13 image, offline, as the calling user, and tests before copying out', () => {
+        accessSync(BUILD, constants.X_OK);
+        expect(Bun.spawnSync(['bash', '-n', BUILD]).exitCode).toBe(0);
+        const sh = read('build-dolphin-plugin.sh');
+        for (const part of [
+            'dolphin-plugin.Dockerfile',
+            '--network none',
+            '--user "$(id -u):$(id -g)"',
+            ':/src:ro',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_COMPILE_WARNING_AS_ERROR=ON',
+            'ctest',
+            'protondrive_overlay.so',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        // Each path runs ctest before its own copy: the --native one, then the docker one (from `docker run` on)
+        const native = sh.slice(sh.indexOf('if [ "$NATIVE" = 1 ]'), sh.indexOf('docker run'));
+        const docker = sh.slice(sh.indexOf('docker run'));
+        for (const part of [native, docker]) {
+            expect(part).toContain('ctest --test-dir');
+            expect(part).toContain('install -m644');
+            expect(part.indexOf('ctest --test-dir')).toBeLessThan(part.indexOf('install -m644'));
+        }
+    });
+
+    test("build-dolphin-plugin.sh --native warns and removes an old plugin when KF6 KIO can't be found", () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-plugin-native-'));
+        try {
+            const bin = path.join(tmp, 'bin');
+            mkdirSync(bin);
+            put(path.join(bin, 'cmake'), '#!/bin/sh\nexit 1\n', 0o755);
+            for (const tool of ['dirname', 'mkdir', 'rm']) {
+                symlinkSync(Bun.which(tool)!, path.join(bin, tool));
+            }
+            const fake = path.join(tmp, 'repo');
+            put(path.join(fake, 'packaging/linux/build-dolphin-plugin.sh'), readFileSync(BUILD, 'utf8'), 0o755);
+            put(path.join(fake, 'linux/dolphin/overlay/CMakeLists.txt'), '');
+            put(path.join(fake, 'release/protondrive_overlay.so'));
+            const p = Bun.spawnSync(
+                ['/bin/bash', path.join(fake, 'packaging/linux/build-dolphin-plugin.sh'), '--native'],
+                { env: { PATH: bin, HOME: tmp }, stdout: 'pipe', stderr: 'pipe' },
+            );
+            const err = p.stderr.toString();
+            expect(p.exitCode).toBe(0);
+            expect(err).toContain('warning');
+            expect(err).toContain('Dolphin');
+            expect(existsSync(path.join(fake, 'release/protondrive_overlay.so'))).toBe(false);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    test('package.sh builds the plugin with the release binaries, stages it for every format, and keeps it out of the glibc check', () => {
+        const sh = read('package.sh');
+        expect(sh).toContain('"$HERE/build-dolphin-plugin.sh"\n');
+        expect(sh).toContain('"$HERE/build-dolphin-plugin.sh" --native');
+        expect(sh).toContain('usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so');
+        expect(sh).toContain('install -Dm644');
+        const glibcCall = sh.split('\n').find((l) => l.includes('glibc-min.sh" '))!;
+        expect(glibcCall).toContain('protondrive"');
+        expect(glibcCall).toContain('protondrive-gui"');
+        expect(glibcCall).toContain('protondrive-vfs"');
+        expect(glibcCall).not.toContain('protondrive_overlay');
+    });
+
+    test('package.sh --skip-build stops when a release build has no plugin', () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-noplugin-'));
+        try {
+            const bin = path.join(tmp, 'bin');
+            mkdirSync(bin);
+            for (const tool of ['dirname', 'python3', 'date', 'uname', 'mkdir']) {
+                symlinkSync(Bun.which(tool)!, path.join(bin, tool));
+            }
+            const fake = path.join(tmp, 'repo');
+            put(path.join(fake, 'packaging/linux/package.sh'), read('package.sh'), 0o755);
+            put(path.join(fake, 'package.json'), '{"version":"0.0.0"}');
+            mkdirSync(path.join(fake, 'release'), { recursive: true });
+            const run = (args: string[]) => {
+                const p = Bun.spawnSync(
+                    ['/bin/bash', path.join(fake, 'packaging/linux/package.sh'), ...args],
+                    { env: { PATH: bin, HOME: tmp }, stdout: 'pipe', stderr: 'pipe' },
+                );
+                return { code: p.exitCode, err: p.stderr.toString() };
+            };
+            const release = run(['--skip-build', '--formats', 'tar']);
+            expect(release.code).toBe(1);
+            expect(release.err).toContain('release/protondrive_overlay.so');
+            expect(release.err).toContain('--skip-build');
+            // --native goes on without it, and fails later, at the programs that are missing
+            const native = run(['--skip-build', '--native', '--formats', 'tar']);
+            expect(native.err).not.toContain('error: release/protondrive_overlay.so is missing');
+            expect(native.err).toContain('Dolphin');
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    test('the Arch package names the status icons in dolphin\'s optdepends, and adds no dependency', () => {
+        const pkgbuild = readFileSync(PKGBUILD, 'utf8');
+        expect(pkgbuild).toMatch(/'dolphin:[^']*status icons[^']*'/);
+        expect(pkgbuild).toContain(
+            "depends=('glibc' 'gcc-libs' 'libxkbcommon' 'vulkan-icd-loader' 'hicolor-icon-theme' 'fuse3')",
+        );
+    });
+});
+
+describe("install.sh and Dolphin's status icons plugin (#593)", () => {
+    const sh = readFileSync(path.join(import.meta.dir, '..', 'packaging', 'linux', 'install.sh'), 'utf8');
+
+    test("install.sh --system puts Dolphin's plugin in Qt's plugin folder, and only in system mode", () => {
+        expect(sh).toContain('qt6_plugin_dirs() {');
+        expect(sh).toContain('qtpaths6');
+        expect(sh).toContain('qtpaths-qt6');
+        expect(sh).toContain('--query QT_INSTALL_PLUGINS');
+        const globs = ['/usr/lib/*-linux-gnu/qt6/plugins', '/usr/lib64/qt6/plugins', '/usr/lib/qt6/plugins'];
+        const at = globs.map((g) => sh.indexOf(g));
+        expect(at.every((i) => i >= 0)).toBe(true);
+        expect(at[0]!).toBeLessThan(at[1]!);
+        expect(at[1]!).toBeLessThan(at[2]!);
+        expect(sh).toContain('install -Dm644 "$src" "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"');
+        // The copy sits inside the system-mode block
+        expect(sh).toMatch(/if \[ "\$MODE" = "system" \]; then\n(?:(?!\n  fi\n)[\s\S])*install -Dm644 "\$src"/);
+        expect(sh).toContain('lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so');
+        expect(sh).toContain('release/protondrive_overlay.so');
+        expect(sh).toContain("Qt 6 isn't installed, so Dolphin's status icons were skipped");
+    });
+
+    test('install.sh --uninstall removes the plugin from every folder qt6_plugin_dirs names', () => {
+        expect(sh).toMatch(
+            /for \w+ in \$\(qt6_plugin_dirs\); do\n\s*rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"/,
+        );
+    });
+
+    test('the --user uninstall leaves the system plugin alone: the removal loop sits inside the system-mode block', () => {
+        // Outside the guard, a --user uninstall would fail on a root-owned file under `set -e` and never reach warn_about_store
+        expect(sh).toMatch(
+            /\n  if \[ "\$MODE" = "system" \]; then\n    for \w+ in \$\(qt6_plugin_dirs\); do\n      rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"\n    done\n  fi\n/,
+        );
+    });
+
+    test('the skip message says how to get the icons later', () => {
+        expect(sh).toMatch(
+            /Qt 6 isn't installed, so Dolphin's status icons were skipped"\n\s*echo "    Run this again after installing Dolphin to add them\."/,
+        );
+    });
+
+    describe('qt6_plugin_dirs', () => {
+        const fn = /^qt6_plugin_dirs\(\) \{\n[\s\S]*?^\}$/m.exec(sh)?.[0] ?? '';
+
+        function run(tmp: string, fakes: Record<string, string>): string[] {
+            // A fresh PATH folder holding only the fakes and uname, so a real qtpaths6 on this machine can't answer
+            const bin = mkdtempSync(path.join(tmp, 'bin-'));
+            symlinkSync(Bun.which('uname')!, path.join(bin, 'uname'));
+            for (const [name, body] of Object.entries(fakes)) put(path.join(bin, name), body, 0o755);
+            const r = Bun.spawnSync(['/bin/bash', '-c', `${fn}\nqt6_plugin_dirs`], { env: { PATH: bin } });
+            return r.stdout.toString().split('\n').filter(Boolean);
+        }
+
+        // The folders the function falls back to that exist here: this machine's architecture first, then the glob
+        const fallbacks = (): string[] =>
+            Bun.spawnSync([
+                'bash',
+                '-c',
+                'for d in "/usr/lib/$(uname -m)-linux-gnu/qt6/plugins" /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do [ -d "$d" ] && echo "$d"; done | awk \'!s[$0]++\'; true',
+            ])
+                .stdout.toString()
+                .split('\n')
+                .filter(Boolean);
+
+        test('prefers what qtpaths6 says, and prints nothing without Qt 6', () => {
+            expect(fn).not.toBe('');
+            const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-qtdirs-'));
+            try {
+                const plugins = path.join(tmp, 'plugins');
+                mkdirSync(plugins);
+                expect(run(tmp, { qtpaths6: `#!/bin/sh\necho ${plugins}\n` })).toEqual([plugins, ...fallbacks()]);
+                // A folder that doesn't exist is left out
+                expect(run(tmp, { qtpaths6: `#!/bin/sh\necho ${path.join(tmp, 'nope')}\n` })).toEqual(fallbacks());
+                // Neither tool: only the usual places (nothing at all without Qt 6)
+                expect(run(tmp, {})).toEqual(fallbacks());
+                // Both tools naming the same folder, which a usual place also is, lists it once
+                const same = `#!/bin/sh\necho ${plugins}\n`;
+                expect(run(tmp, { qtpaths6: same, 'qtpaths-qt6': same })).toEqual([plugins, ...fallbacks()]);
+                // A usual place named by qtpaths6 isn't listed again by the fallbacks
+                const usual = fallbacks()[0];
+                if (usual) {
+                    expect(run(tmp, { 'qtpaths-qt6': `#!/bin/sh\necho ${usual}\n` })).toEqual(fallbacks());
+                }
+                // This machine's architecture comes first among the fallbacks, ahead of the glob
+                expect(fn).toContain('/usr/lib/$(uname -m)-linux-gnu/qt6/plugins');
+            } finally {
+                rmSync(tmp, { recursive: true, force: true });
+            }
+        });
     });
 });
