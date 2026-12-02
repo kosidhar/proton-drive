@@ -11,7 +11,7 @@ const LINUX = path.join(ROOT, 'packaging', 'linux');
 const read = (name: string) => readFileSync(path.join(LINUX, name), 'utf8');
 const OWN_DIRS = ['/usr/share/protondrive', '/usr/share/protondrive/tray', '/usr/share/licenses/kosidhar-protondrive'];
 
-type Entry = { src?: string; dst: string; type?: string; file_info?: { mode?: number } };
+type Entry = { src?: string; dst: string; type?: string; packager?: string; file_info?: { mode?: number } };
 // nfpm reads `mode: 0755` as octal; a YAML 1.2 parser may read it as decimal. Either way, name it as written.
 const modeOf = (e: Entry) => ({ 493: '0755', 755: '0755', 420: '0644', 644: '0644' })[e.file_info?.mode ?? -1] ?? String(e.file_info?.mode);
 
@@ -28,8 +28,12 @@ function put(rel: string, mode = 0o664): void {
     chmodSync(full, mode);
 }
 
-function contents(): Entry[] {
-    const run = Bun.spawnSync(['bash', path.join(LINUX, 'nfpm-contents.sh'), stage]);
+function run(...extra: string[]) {
+    return Bun.spawnSync(['bash', path.join(LINUX, 'nfpm-contents.sh'), stage, ...extra]);
+}
+
+function contents(...extra: string[]): Entry[] {
+    const run = Bun.spawnSync(['bash', path.join(LINUX, 'nfpm-contents.sh'), stage, ...extra]);
     expect(run.stderr.toString()).toBe('');
     expect(run.exitCode).toBe(0);
     return (Bun.YAML.parse(`contents:\n${run.stdout.toString()}`) as { contents: Entry[] }).contents;
@@ -84,6 +88,56 @@ describe('the packages own only their own folders (#548)', () => {
         stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
         put('usr/share/protondrive/x.txt');
         expect(contents().filter((e) => e.type === 'dir').map((e) => e.dst)).toEqual(['/usr/share/protondrive']);
+    });
+
+    const PLUGIN = 'kf6/overlayicon/protondrive_overlay.so';
+
+    test('a staged Qt plugin goes to Debian\'s and Fedora\'s Qt folders, never Arch\'s, and owns no folder (#593)', () => {
+        stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
+        put(`usr/lib/qt6/plugins/${PLUGIN}`);
+        put('usr/lib/systemd/user/protondrive.service');
+
+        const entries = contents('x86_64-linux-gnu');
+        const src = path.join(stage, `usr/lib/qt6/plugins/${PLUGIN}`);
+        const plugin = entries.filter((e) => e.dst.endsWith('protondrive_overlay.so'));
+        expect(plugin.map((e) => ({ dst: e.dst, packager: e.packager, src: e.src, mode: modeOf(e) })).sort((a, b) => a.dst.localeCompare(b.dst))).toEqual([
+            { dst: `/usr/lib/x86_64-linux-gnu/qt6/plugins/${PLUGIN}`, packager: 'deb', src, mode: '0644' },
+            { dst: `/usr/lib64/qt6/plugins/${PLUGIN}`, packager: 'rpm', src, mode: '0644' },
+        ]);
+        expect(entries.some((e) => e.dst.startsWith('/usr/lib/qt6/'))).toBe(false);
+        const service = entries.filter((e) => e.dst === '/usr/lib/systemd/user/protondrive.service');
+        expect(service).toHaveLength(1);
+        expect(service[0]!.packager).toBeUndefined();
+        expect(entries.filter((e) => e.type === 'dir' && e.dst.startsWith('/usr/lib'))).toEqual([]);
+    });
+
+    test('the Debian folder follows the build\'s triplet', () => {
+        stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
+        put(`usr/lib/qt6/plugins/${PLUGIN}`);
+        const deb = contents('aarch64-linux-gnu').find((e) => e.packager === 'deb');
+        expect(deb?.dst).toBe(`/usr/lib/aarch64-linux-gnu/qt6/plugins/${PLUGIN}`);
+    });
+
+    test('a staged Qt plugin without a triplet is refused', () => {
+        stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
+        put(`usr/lib/qt6/plugins/${PLUGIN}`);
+        const r = run();
+        expect(r.exitCode).toBe(1);
+        expect(r.stdout.toString()).toBe('');
+        expect(r.stderr.toString()).toContain('multiarch triplet');
+    });
+
+    test('without a staged plugin the triplet is optional', () => {
+        stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
+        put('usr/lib/systemd/user/protondrive.service');
+        expect(contents().map((e) => e.dst)).toEqual(['/usr/lib/systemd/user/protondrive.service']);
+    });
+
+    test('package.sh passes the build\'s triplet', () => {
+        const sh = read('package.sh');
+        expect(sh).toMatch(/x86_64\)[^\n]*DEB_MULTIARCH=x86_64-linux-gnu/);
+        expect(sh).toMatch(/aarch64 \| arm64\)[^\n]*DEB_MULTIARCH=aarch64-linux-gnu/);
+        expect(sh).toContain('nfpm-contents.sh" "$STAGE" "$DEB_MULTIARCH"');
     });
 
     test('nfpm.yaml takes the generated list instead of whole trees, and staging uses umask 022', () => {

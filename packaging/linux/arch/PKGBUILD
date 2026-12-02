@@ -14,7 +14,7 @@ optdepends=(
   'nautilus-python: GNOME Files (Nautilus) context menu and sync emblem integration'
   'libayatana-appindicator: Tray icon (AppIndicator support)'
   'nemo-python: Cinnamon (Nemo) context menu and sync emblem integration'
-  'dolphin: KDE Plasma Dolphin service menu integration'
+  'dolphin: KDE Plasma Dolphin right-click menu and sync status icons'
 )
 source=("kosidhar-protondrive-${pkgver}-linux-${CARCH}.tar.gz")
 sha256sums=('SKIP')

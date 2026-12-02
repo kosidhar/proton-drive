@@ -40,6 +40,7 @@ describe('Arch PKGBUILD package()', () => {
             put(path.join(root, 'share', 'applications', 'x.desktop'));
             symlinkSync('x.desktop', path.join(root, 'share', 'applications', 'link.desktop'));
             put(path.join(root, 'lib', 'systemd', 'user', 'protondrive.service'));
+            put(path.join(root, 'lib', 'qt6', 'plugins', 'kf6', 'overlayicon', 'protondrive_overlay.so'));
             put(path.join(root, 'install.sh'), '#!/bin/sh\n', 0o755);
             mkdirSync(pkgdir, { recursive: true });
 
@@ -59,6 +60,7 @@ describe('Arch PKGBUILD package()', () => {
             expect(lstatSync(link).isSymbolicLink()).toBe(true);
             expect(readlinkSync(link)).toBe('x.desktop');
             expect(existsSync(path.join(usr, 'lib', 'systemd', 'user', 'protondrive.service'))).toBe(true);
+            expect(existsSync(path.join(usr, 'lib', 'qt6', 'plugins', 'kf6', 'overlayicon', 'protondrive_overlay.so'))).toBe(true);
             expect(existsSync(path.join(usr, 'install.sh'))).toBe(false);
             expect(readdirSync(usr).sort()).toEqual(['bin', 'lib', 'share']);
         } finally {
@@ -575,5 +577,13 @@ describe("Dolphin's status icons plugin in the packages (#593)", () => {
         } finally {
             rmSync(tmp, { recursive: true, force: true });
         }
+    });
+
+    test('the Arch package names the status icons in dolphin\'s optdepends, and adds no dependency', () => {
+        const pkgbuild = readFileSync(PKGBUILD, 'utf8');
+        expect(pkgbuild).toMatch(/'dolphin:[^']*status icons[^']*'/);
+        expect(pkgbuild).toContain(
+            "depends=('glibc' 'gcc-libs' 'libxkbcommon' 'vulkan-icd-loader' 'hicolor-icon-theme' 'fuse3')",
+        );
     });
 });

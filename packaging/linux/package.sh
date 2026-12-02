@@ -48,8 +48,8 @@ done
 
 ARCH="$(uname -m)"
 case "$ARCH" in
-  x86_64) DEB_ARCH=amd64; NFPM_BIN_ARCH=x86_64 ;;
-  aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64; NFPM_BIN_ARCH=arm64 ;;
+  x86_64) DEB_ARCH=amd64; DEB_MULTIARCH=x86_64-linux-gnu; NFPM_BIN_ARCH=x86_64 ;;
+  aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64; DEB_MULTIARCH=aarch64-linux-gnu; NFPM_BIN_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
 
@@ -217,7 +217,7 @@ if has deb || has rpm; then
 
   export VERSION
   export NFPM_ARCH="$DEB_ARCH"
-  "$HERE/nfpm-contents.sh" "$STAGE" > "$WORK/contents.yaml"
+  "$HERE/nfpm-contents.sh" "$STAGE" "$DEB_MULTIARCH" > "$WORK/contents.yaml"
   sed "s|\${STAGE}|$STAGE|g" "$HERE/nfpm.yaml" \
     | awk -v list="$WORK/contents.yaml" '/# @STAGED_CONTENTS@/ { while ((getline line < list) > 0) print line; next } { print }' \
     > "$WORK/nfpm.yaml"
