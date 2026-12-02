@@ -312,3 +312,21 @@ describe('check-signatures.sh (#523)', () => {
         expect(result.status).toBe(0);
     });
 });
+
+describe('the docs say how to verify a download (#523)', () => {
+    const shown = '59BA 0BB7 EB1B D663 2452  ED71 610B DB61 48EE 6FA2';
+
+    test('README and INSTALL.md show the pinned fingerprint', () => {
+        const pinned = read('packaging/linux/release-key.sh').match(/^RELEASE_KEY_FINGERPRINT=(\w+)$/m)?.[1];
+        expect(shown.replace(/ /g, '')).toBe(pinned!);
+        expect(read('README.md')).toContain(shown);
+        expect(read('docs/INSTALL.md')).toContain(shown);
+    });
+
+    test('INSTALL.md says how to verify and how rpm systems import the key', () => {
+        const doc = read('docs/INSTALL.md');
+        for (const part of ['gpg --verify SHA256SUMS.asc SHA256SUMS', 'sha256sum -c SHA256SUMS --ignore-missing', KEY_FILE, 'sudo rpm --import']) {
+            expect(doc).toContain(part);
+        }
+    });
+});

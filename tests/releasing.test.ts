@@ -22,7 +22,7 @@ describe('the release process is written down for every agent (#510)', () => {
             'bun run set-version X.Y.Z',
             'packaging/linux/package.sh',
             'packaging/linux/verify-release.sh',
-            'sha256sum kosidhar-protondrive-X.Y.Z-*',
+            'packaging/linux/sign-release.sh',
             'gh release create vX.Y.Z --latest --title "vX.Y.Z"',
             'Not made by or affiliated with Proton AG',
         ]) {
@@ -34,6 +34,16 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(doc).toContain('RUST_VERSION');
         // Full releases, so the newest is Latest in the sidebar (#596)
         expect(doc).not.toContain('--prerelease');
+        // Signed releases (#523): build, sign, verify, publish, with the signature and the key on the release
+        const at = (s: string) => doc.indexOf(s);
+        expect(at('packaging/linux/package.sh')).toBeLessThan(at('packaging/linux/sign-release.sh'));
+        expect(at('packaging/linux/sign-release.sh')).toBeLessThan(at('packaging/linux/verify-release.sh'));
+        expect(at('packaging/linux/verify-release.sh')).toBeLessThan(at('gh release create'));
+        const publish = doc.slice(at('gh release create'), doc.indexOf('```', at('gh release create')));
+        expect(publish).toContain('SHA256SUMS.asc');
+        expect(publish).toContain('kosidhar-protondrive-release-key.asc');
+        expect(doc).toContain('**Never** pass `--unsigned` for a release');
+        expect(doc).not.toContain('sha256sum kosidhar-protondrive-X.Y.Z-*');
     });
 
     test('CLAUDE.md points to RELEASING.md and says how to install on the owner\'s laptop, backup first', () => {
