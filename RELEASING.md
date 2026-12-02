@@ -7,6 +7,9 @@ The repo's general rules in `CLAUDE.md` apply too.
 
 - **Docker** is installed and running. The release binaries are built in an Ubuntu 22.04 container.
 - **Tools:** `bun`, `cargo` and an authenticated `gh` are available.
+- **Signing (#523):** `rpm` is installed, for `rpmsign` (`sudo apt install rpm`), and the release key is in the owner's
+  keyring (`gpg --list-secret-keys 59BA0BB7EB1BD6632452ED71610BDB6148EE6FA2`). Only the owner can sign, since gpg asks
+  for the key's passphrase.
 - **Starting point:** you're on a clean, up-to-date `main` (`git status` is clean, `git pull` done).
 - **Checks:** every check in `CLAUDE.md` passes on `main`.
 - **Version number:** pick it with semantic versioning. While it's `0.x`, new features bump the middle number

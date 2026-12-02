@@ -40,8 +40,10 @@ These rules apply to every person and every AI agent working here. `AGENTS.md` a
 Follow `RELEASING.md` step by step. In short:
 - bump with `bun run set-version X.Y.Z` and move `CHANGELOG.md`'s Unreleased section to the new version, in a PR (`main` is protected), then tag `vX.Y.Z`;
 - build with `packaging/linux/package.sh`, never with `--native` or `--allow-newer-glibc`;
-- check with `packaging/linux/verify-release.sh`, which must pass;
-- publish a full GitHub release marked Latest, with that version's files only, its notes taken from the changelog.
+- sign with `packaging/linux/sign-release.sh`: only the owner can, since gpg asks for the release key's passphrase;
+- check with `packaging/linux/verify-release.sh`, which must pass, never with `--unsigned`;
+- publish a full GitHub release marked Latest, with that version's files only, plus `SHA256SUMS.asc` and the release
+  key, its notes taken from the changelog.
 
 ## Install on the owner's laptop
 

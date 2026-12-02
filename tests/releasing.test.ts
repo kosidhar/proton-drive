@@ -44,6 +44,18 @@ describe('the release process is written down for every agent (#510)', () => {
         expect(publish).toContain('kosidhar-protondrive-release-key.asc');
         expect(doc).toContain('**Never** pass `--unsigned` for a release');
         expect(doc).not.toContain('sha256sum kosidhar-protondrive-X.Y.Z-*');
+        // Signing needs rpm and the owner's key, said before the steps start (#523)
+        const before = doc.slice(0, at('## Steps'));
+        expect(before).toContain('sudo apt install rpm');
+        expect(before).toContain('gpg --list-secret-keys');
+    });
+
+    test("CLAUDE.md's short version of the release signs before checking, and never checks --unsigned (#523)", () => {
+        const releasing = read('CLAUDE.md').split('## Releasing')[1]!.split('\n## ')[0]!;
+        const at = (s: string) => releasing.indexOf(s);
+        expect(at('packaging/linux/sign-release.sh')).toBeGreaterThan(at('packaging/linux/package.sh'));
+        expect(at('packaging/linux/sign-release.sh')).toBeLessThan(at('packaging/linux/verify-release.sh'));
+        expect(releasing).toContain('never with `--unsigned`');
     });
 
     test('CLAUDE.md points to RELEASING.md and says how to install on the owner\'s laptop, backup first', () => {
