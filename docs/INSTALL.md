@@ -109,9 +109,13 @@ rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop
    ~/.local/share/nautilus-python/extensions/kosidhar_protondrive_nautilus.py \
    ~/.local/share/nemo-python/extensions/proton_drive_nemo.py \
    ~/.local/share/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg \
-   ~/.local/share/proton-drive-ubuntu/appimage
+   ~/.local/share/proton-drive-ubuntu/appimage \
+   ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
+   "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
 update-mime-database ~/.local/share/mime
 ```
+
+Dolphin stops showing the status icons after your next log-in.
 
 For online-only files the AppImage needs FUSE 3 (`fuse3`) installed on your system.
 Before deleting the AppImage, turn off
