@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import {
     chmodSync,
     copyFileSync,
@@ -27,9 +27,11 @@ function put(file: string, body = 'x', mode = 0o644): void {
 describe('the login script appends once (#593)', () => {
     const home = '/h/John Smith$';
     const P = `${home}/.local/lib/qt6/plugins`;
+    const emptyRoot = mkdtempSync(path.join(os.tmpdir(), 'pd-dolphin-root-'));
+    afterAll(() => rmSync(emptyRoot, { recursive: true, force: true }));
 
-    function source(shell: string, before: string | undefined, times = 1): string {
-        const env: Record<string, string> = { HOME: home, PATH: '/usr/bin:/bin' };
+    function source(shell: string, before: string | undefined, times = 1, root = emptyRoot): string {
+        const env: Record<string, string> = { HOME: home, PATH: '/usr/bin:/bin', PROTONDRIVE_HOST_ROOT: root };
         if (before !== undefined) env.QT_PLUGIN_PATH = before;
         const dots = Array.from({ length: times }, () => '. "$1"').join('; ');
         const r = Bun.spawnSync([shell, '-c', `${dots}; printf %s "\${QT_PLUGIN_PATH-unset}"`, 'sh', LOGIN_SCRIPT], {
@@ -56,10 +58,37 @@ describe('the login script appends once (#593)', () => {
 
     test('exports the variable', () => {
         const r = Bun.spawnSync(['/bin/sh', '-c', '. "$1"; /usr/bin/env', 'sh', LOGIN_SCRIPT], {
-            env: { HOME: home, PATH: '/usr/bin:/bin' },
+            env: { HOME: home, PATH: '/usr/bin:/bin', PROTONDRIVE_HOST_ROOT: emptyRoot },
         });
         expect(r.stdout.toString()).toContain(`QT_PLUGIN_PATH=${P}\n`);
     });
+
+    for (const shell of ['/bin/sh', 'bash']) {
+        for (const d of ['usr/lib/x86_64-linux-gnu/qt6/plugins', 'usr/lib64/qt6/plugins', 'usr/lib/qt6/plugins']) {
+            test(`leaves QT_PLUGIN_PATH alone when a package has the plugin in ${d} (${shell})`, () => {
+                const root = mkdtempSync(path.join(os.tmpdir(), 'pd-dolphin-root-'));
+                try {
+                    put(path.join(root, d, PLUGIN_REL));
+                    expect(source(shell, undefined, 1, root)).toBe('unset');
+                    expect(source(shell, '/a', 1, root)).toBe('/a');
+                    const r = Bun.spawnSync(
+                        [shell, '-c', '. "$1"; printf %s "${_pd_qt-unset}"', 'sh', LOGIN_SCRIPT],
+                        { env: { HOME: home, PATH: '/usr/bin:/bin', PROTONDRIVE_HOST_ROOT: root } },
+                    );
+                    expect(r.stdout.toString()).toBe('unset');
+                } finally {
+                    rmSync(root, { recursive: true, force: true });
+                }
+            });
+        }
+
+        test(`leaves no helper variable behind without a package's plugin (${shell})`, () => {
+            const r = Bun.spawnSync([shell, '-c', '. "$1"; printf %s "${_pd_qt-unset}"', 'sh', LOGIN_SCRIPT], {
+                env: { HOME: home, PATH: '/usr/bin:/bin', PROTONDRIVE_HOST_ROOT: emptyRoot },
+            });
+            expect(r.stdout.toString()).toBe('unset');
+        });
+    }
 });
 
 describe('install.sh --user and Dolphin\'s status icons (#593)', () => {
@@ -185,6 +214,20 @@ describe('install.sh --user and Dolphin\'s status icons (#593)', () => {
             } finally {
                 cleanup();
             }
+        }
+    });
+
+    test("a login script that can't be written doesn't stop the install", () => {
+        try {
+            const f = build(true);
+            put(path.join(f.home, '.config/plasma-workspace/env'), 'not a folder\n');
+            const r = f.run();
+            expect(r.code).toBe(0);
+            expect(r.out).toContain(`    Couldn't write ${userScript(f.home)}, so Dolphin won't show the status icons\n`);
+            expect(r.out).not.toContain('log out and back in');
+            expect(existsSync(path.join(f.home, '.config/systemd/user/protondrive.service'))).toBe(true);
+        } finally {
+            cleanup();
         }
     });
 

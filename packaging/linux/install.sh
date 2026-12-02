@@ -161,9 +161,10 @@ install_dolphin_plugin() {
   fi
   [ -f "$script" ] && was_there=1 || was_there=0
   install -Dm644 "$src" "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
-  install -Dm644 "$login" "$script"
   echo "    Dolphin's status icons: $PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
-  if [ "$was_there" = 0 ]; then
+  if ! install -Dm644 "$login" "$script"; then
+    echo "    Couldn't write $script, so Dolphin won't show the status icons"
+  elif [ "$was_there" = 0 ]; then
     echo "    Dolphin shows them after you log out and back in."
   fi
 }
