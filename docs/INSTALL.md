@@ -43,6 +43,7 @@ weak dependencies. If you have, install those two yourself.
 
 - **Files:** restart it once (`nautilus -q`) so it loads the extension.
 - **The tray icon:** on GNOME, enable the "AppIndicator and KStatusNotifierItem Support" extension.
+- **Dolphin:** On Plasma 6, Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
 
 The `.rpm` is built and checked less often than the `.deb`. Please report anything that doesn't work.
 
@@ -59,7 +60,7 @@ You have two options on immutable Fedora desktops:
   Kinoite and KDE Bazzite, or GNOME Files on Silverblue and GNOME Bazzite) are installed as a layered package that stays
   in place across OS updates. On GNOME, layer `nautilus-python` and `libayatana-appindicator-gtk3` too, since
   `rpm-ostree` skips weak dependencies by default. To remove it later, run `rpm-ostree uninstall kosidhar-protondrive`
-  and reboot.
+  and reboot. On Plasma 6 (Kinoite, KDE Bazzite), Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
 - **Run the [AppImage](#appimage-any-distribution-nothing-to-install):** no package layering or reboot needed. On first
   run it sets up Dolphin's right-click menu (and the GNOME Files or Nemo extension if `nautilus-python` or `nemo-python`
   is already installed) plus the Proton Docs and Sheets open handler.
@@ -68,7 +69,7 @@ You have two options on immutable Fedora desktops:
 
 Download `kosidhar-protondrive-<version>-linux-x86_64.tar.gz` and `PKGBUILD` from the same release on the
 [Releases](https://github.com/kosidhar/proton-drive-linux/releases) page, put both in one folder, and run `makepkg -si`
-there. For the Files integration and the tray icon, install `nautilus-python` and `libayatana-appindicator`.
+there. For the Files integration and the tray icon, install `nautilus-python` and `libayatana-appindicator`. On Plasma 6, Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
 
 ## AppImage (any distribution, nothing to install)
 
@@ -126,7 +127,8 @@ It installs the app, the service and the Files extension, but not their dependen
 - the Python bindings for Files (`python3-nautilus` or `nautilus-python`), for the status icons and right-click menu;
 - an AppIndicator library (`gir1.2-ayatanaappindicator3-0.1` or `libayatana-appindicator-gtk3`), for the tray icon.
 
-`./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either.
+`./install.sh --system` installs into `/usr` instead (as root), and `--uninstall` removes either. Only `--system` adds
+Dolphin's sync status icons. On Plasma 6, Dolphin shows the sync status icons after Dolphin is restarted (close every Dolphin window).
 
 ## The first run
 
