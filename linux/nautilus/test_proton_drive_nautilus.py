@@ -180,6 +180,16 @@ class ClientMatchesTrayTest(unittest.TestCase):
             self.assertEqual(inspect.getsource(getattr(ext, name)), inspect.getsource(getattr(tray, name)), name)
 
 
+class SharedEmblemRulesTest(unittest.TestCase):
+    def test_emblem_for_matches_the_shared_fixture(self):
+        """linux/emblem-rules.json is also run by the Dolphin plugin's tests, so the two rules can't drift."""
+        with open(os.path.join(HERE, "..", "emblem-rules.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertGreater(len(cases), 20)
+        for case in cases:
+            self.assertEqual(ext.emblem_for(case["state"]), case["emblem"], case["state"])
+
+
 class EmblemTest(unittest.TestCase):
     def test_emblem_for_every_state(self):
         self.assertIsNone(ext.emblem_for(None))
