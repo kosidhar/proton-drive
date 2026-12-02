@@ -757,10 +757,11 @@ describe("install.sh and Dolphin's status icons plugin (#593)", () => {
         );
     });
 
-    test('the --user uninstall leaves the system plugin alone: the removal loop sits inside the system-mode block', () => {
-        // Outside the guard, a --user uninstall would fail on a root-owned file under `set -e` and never reach warn_about_store
+    test('the --user uninstall leaves the system plugins alone: the removal loops sit inside the system-mode block', () => {
+        // Outside the guard, a --user uninstall would fail on a root-owned file under `set -e` and never reach warn_about_store.
+        // The Qt 5 loop (#617) sits there too.
         expect(sh).toMatch(
-            /\n  if \[ "\$MODE" = "system" \]; then\n    for \w+ in \$\(qt6_plugin_dirs\); do\n      rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"\n    done\n  else\n/,
+            /\n  if \[ "\$MODE" = "system" \]; then\n    for \w+ in \$\(qt6_plugin_dirs\); do\n      rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"\n    done\n    while IFS= read -r (\w+); do\n      if \[ -n "\$\1" \]; then rm -f "\$\1\/qt5\/plugins\/kf5\/overlayicon\/protondrive_overlay\.so"; fi\n    done <<< "\$\(qt5_lib_dirs\)"\n  else\n/,
         );
     });
 
