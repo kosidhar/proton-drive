@@ -125,36 +125,64 @@ $dir"
   done
 }
 
-# Takes back a --user copy of Dolphin's status icons plugin, and the login script $1 if it is ours (its marker line)
-take_back_user_plugin() {
-  rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
-  if [ "$(head -n 1 "$1" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
-    rm -f "$1"
-  fi
+# The library folders a KF5 system may use (#617), one per line, this machine's own architecture first, without repeats
+qt5_lib_dirs() {
+  local host="${PROTONDRIVE_HOST_ROOT:-}" seen="" dir
+  for dir in "$host/usr/lib/$(uname -m)-linux-gnu" "$host"/usr/lib/*-linux-gnu "$host/usr/lib64" "$host/usr/lib"; do
+    [ -d "$dir" ] || continue
+    case "
+$seen
+" in *"
+$dir
+"*) continue ;; esac
+    seen="$seen
+$dir"
+    echo "$dir"
+  done
 }
 
-# Dolphin's status icons plugin (#593). $1 is where this install found the plugin, $2 the login script.
-# --system: into Qt's own plugin folder. --user: into ~/.local/lib/qt6/plugins, and a Plasma login script adds that
-# folder to QT_PLUGIN_PATH. When a package already has the plugin, a user copy would shadow it (the user folder
-# comes first), so it and our login script are taken back instead. So are they on a Qt too old to load the plugin.
+# The first of those with KF5's KIOWidgets, which holds the KOverlayIconPlugin the Plasma 5 plugin needs; nothing
+# without it. Qt 5's plugin folder is its qt5/plugins, and Qt 5 itself its libQt5Core.so.5.
+kf5_lib_dir() {
+  local dir
+  while IFS= read -r dir; do
+    if [ -n "$dir" ] && [ -e "$dir/libKF5KIOWidgets.so.5" ]; then
+      echo "$dir"
+      return 0
+    fi
+  done <<< "$(qt5_lib_dirs)"
+  return 0
+}
+
+# Qt tags its symbols with the minor version that added them (#615). $1: a Qt Core library, $2: its first tag (Qt_6.0),
+# $3: the tag the plugin needs (Qt_6.8). True when the library has tags but not that one. One with no tags at all, or
+# not there, gets the benefit of the doubt.
+qt_too_old() {
+  [ -f "$1" ] && grep -qaF "$2" "$1" && ! grep -qaF "$3" "$1"
+}
+
+# Dolphin's status icons plugin for Plasma 6 (#593). $1 is where this install found it.
+# --system: into Qt's own plugin folder. --user: into ~/.local/lib/qt6/plugins, which the Plasma login script
+# (sync_login_script) adds to QT_PLUGIN_PATH. When a package already has the plugin, a user copy would shadow it (the
+# user folder comes first), so it is taken back instead. So is it on a Qt too old to load the plugin.
 install_dolphin_plugin() {
-  local src="$1" login="$2" plugin_dir dir installed="" script was_there core
+  local src="$1" plugin_dir dir installed="" core
   [ -f "$src" ] || return 0
   plugin_dir="$(qt6_plugin_dirs)"
   if [ -z "$plugin_dir" ]; then
-    echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
-    echo "    Run this again after installing Dolphin to add them."
+    # Plasma 5 (#617) has no Qt 6 and needs none: there this would only mislead
+    if [ -z "$(kf5_lib_dir)" ]; then
+      echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
+      echo "    Run this again after installing Dolphin to add them."
+    fi
     return 0
   fi
-  script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
-  # Qt tags its symbols with the minor version that added them, and the plugin needs Qt 6.8's (#615): a Qt 6 without
-  # that tag is older. One with no tags at all, or whose library isn't next to its plugin folder, gets the benefit of
-  # the doubt.
+  # The plugin needs Qt 6.8's tag (#615). Its library is looked for next to the first plugin folder.
   core="${plugin_dir%%$'\n'*}"
   core="${core%/qt6/plugins}/libQt6Core.so.6"
-  if [ -f "$core" ] && grep -qaF 'Qt_6.0' "$core" && ! grep -qaF 'Qt_6.8' "$core"; then
+  if qt_too_old "$core" Qt_6.0 Qt_6.8; then
     echo "    This Qt is older than 6.8, so Dolphin's status icons were skipped"
-    [ "$MODE" = "system" ] || take_back_user_plugin "$script"
+    [ "$MODE" = "system" ] || rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
     return 0
   fi
   if [ "$MODE" = "system" ]; then
@@ -170,13 +198,56 @@ install_dolphin_plugin() {
     fi
   done <<< "$plugin_dir"
   if [ -n "$installed" ]; then
-    take_back_user_plugin "$script"
+    rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
     echo "    Dolphin's status icons: already installed in $installed/kf6/overlayicon"
     return 0
   fi
-  [ -f "$script" ] && was_there=1 || was_there=0
   install -Dm644 "$src" "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
   echo "    Dolphin's status icons: $PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+}
+
+# Its Plasma 5 build (#617), by the same rules in Qt 5's folders: ~/.local/lib/qt5/plugins for --user. Only where KF5's
+# KIOWidgets is: Qt 5 alone is on many systems without Plasma 5, so without it nothing is said.
+install_dolphin_plugin_kf5() {
+  local src="$1" lib dir
+  [ -f "$src" ] || return 0
+  lib="$(kf5_lib_dir)"
+  [ -n "$lib" ] || return 0
+  if qt_too_old "$lib/libQt5Core.so.5" Qt_5.0 Qt_5.15; then
+    echo "    This Qt 5 is older than 5.15, so Dolphin's status icons (Plasma 5) were skipped"
+    [ "$MODE" = "system" ] || rm -f "$PREFIX/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+    return 0
+  fi
+  if [ "$MODE" = "system" ]; then
+    install -Dm644 "$src" "$lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+    echo "    Dolphin's status icons (Plasma 5): $lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+    return 0
+  fi
+  while IFS= read -r dir; do
+    if [ -n "$dir" ] && [ -f "$dir/qt5/plugins/kf5/overlayicon/protondrive_overlay.so" ]; then
+      rm -f "$PREFIX/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+      echo "    Dolphin's status icons (Plasma 5): already installed in $dir/qt5/plugins/kf5/overlayicon"
+      return 0
+    fi
+  done <<< "$(qt5_lib_dirs)"
+  install -Dm644 "$src" "$PREFIX/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+  echo "    Dolphin's status icons (Plasma 5): $PREFIX/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+}
+
+# --user: the Plasma login script ($1 is this install's copy) that puts the user plugin folders on QT_PLUGIN_PATH. It is
+# there while either user copy is. Otherwise ours is taken back, by its marker line: a user's own file of that name stays.
+sync_login_script() {
+  local login="$1" script was_there
+  script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
+  if [ ! -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so" ] \
+    && [ ! -f "$PREFIX/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so" ]; then
+    if [ "$(head -n 1 "$script" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
+      rm -f "$script"
+    fi
+    return 0
+  fi
+  [ -f "$login" ] || return 0
+  [ -f "$script" ] && was_there=1 || was_there=0
   if ! install -Dm644 "$login" "$script"; then
     echo "    Couldn't write $script, so Dolphin won't show the status icons"
   elif [ "$was_there" = 0 ]; then
@@ -215,16 +286,23 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "$PREFIX/share/nemo-python/extensions/proton_drive_nemo.py" \
     "$PREFIX/share/kio/servicemenus/protondrive.desktop"
   rm -rf "$PREFIX/share/protondrive"
-  # Dolphin's status icons plugin. --system: from every Qt 6 folder it could have gone to. --user: our own copy and
-  # login script, the script only when it is ours (first line is the marker), then the folders that leaves empty
+  # Dolphin's status icons plugins. --system: from every Qt 6 folder, and every Qt 5 folder (#617), they could have gone
+  # to. --user: our own copies and login script, the script only when it is ours (first line is the marker), then the
+  # folders that leaves empty
   if [ "$MODE" = "system" ]; then
     for plugin_dir in $(qt6_plugin_dirs); do
       rm -f "$plugin_dir/kf6/overlayicon/protondrive_overlay.so"
     done
+    while IFS= read -r lib_dir; do
+      if [ -n "$lib_dir" ]; then rm -f "$lib_dir/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"; fi
+    done <<< "$(qt5_lib_dirs)"
   else
     rm -f "$PREFIX/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
     rmdir "$PREFIX/lib/qt6/plugins/kf6/overlayicon" "$PREFIX/lib/qt6/plugins/kf6" "$PREFIX/lib/qt6/plugins" \
       "$PREFIX/lib/qt6" 2>/dev/null || true
+    rm -f "$PREFIX/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+    rmdir "$PREFIX/lib/qt5/plugins/kf5/overlayicon" "$PREFIX/lib/qt5/plugins/kf5" "$PREFIX/lib/qt5/plugins" \
+      "$PREFIX/lib/qt5" 2>/dev/null || true
     login_script="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-workspace/env/protondrive-qt-plugins.sh"
     if [ "$(head -n 1 "$login_script" 2>/dev/null)" = '# X-Kosidhar-ProtonDrive=true' ]; then
       rm -f "$login_script"
@@ -284,7 +362,9 @@ if [ -d "$SRC_Root/bin" ]; then
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   [ -f "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" ] && \
     install -Dm644 "$SRC_Root/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg"
-  install_dolphin_plugin "$SRC_Root/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so" "$SRC_Root/share/protondrive/protondrive-qt-plugins.sh"
+  install_dolphin_plugin "$SRC_Root/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
+  install_dolphin_plugin_kf5 "$SRC_Root/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+  [ "$MODE" = "system" ] || sync_login_script "$SRC_Root/share/protondrive/protondrive-qt-plugins.sh"
 else
   install -Dm755 "$SRC_Root/release/protondrive" "$PREFIX/bin/protondrive"
   install -Dm755 "$SRC_Root/release/protondrive-gui" "$PREFIX/bin/protondrive-gui"
@@ -308,7 +388,9 @@ else
   install -Dm644 "$SRC_Root/assets/mimetypes/LICENSE" "$PREFIX/share/licenses/kosidhar-protondrive/LICENSE.proton-file-icons"
   install -Dm644 "$SRC_Root/assets/mimetypes/application-vnd.proton.doc.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.doc.svg"
   install -Dm644 "$SRC_Root/assets/mimetypes/application-vnd.proton.sheet.svg" "$PREFIX/share/icons/hicolor/scalable/mimetypes/application-vnd.proton.sheet.svg"
-  install_dolphin_plugin "$SRC_Root/release/protondrive_overlay.so" "$SRC_Root/linux/dolphin/protondrive-qt-plugins.sh"
+  install_dolphin_plugin "$SRC_Root/release/protondrive_overlay.so"
+  install_dolphin_plugin_kf5 "$SRC_Root/release/protondrive_overlay_kf5.so"
+  [ "$MODE" = "system" ] || sync_login_script "$SRC_Root/linux/dolphin/protondrive-qt-plugins.sh"
 fi
 
 cat > "$SYSTEMD_USER_DIR/protondrive.service" <<EOF

@@ -54,7 +54,7 @@ syncs: changes made through the link aren't uploaded.
 | Warning | An error or a conflict: the app's Home says what to do |
 | Lock | A Proton Docs or Sheets file, which is read-only |
 
-The icons update by themselves within a couple of seconds. They appear in GNOME Files, Cinnamon's Nemo and, on Plasma 6,
+The icons update by themselves within a couple of seconds. They appear in GNOME Files, Cinnamon's Nemo and, on Plasma 5 and 6,
 Dolphin, which also has the right-click menu below: see the
 [README](../README.md#works-best-with).
 

@@ -24,4 +24,6 @@ package() {
   local root="${srcdir}/kosidhar-protondrive-${pkgver}-linux-${CARCH}"
   install -d "${pkgdir}/usr"
   cp -a "${root}/bin" "${root}/share" "${root}/lib" "${pkgdir}/usr/"
+  # Dolphin's plugin for Plasma 5: Arch has only Plasma 6
+  rm -rf "${pkgdir}/usr/lib/qt5"
 }

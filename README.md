@@ -62,7 +62,7 @@ and a Proton account with Drive. Download your package from the
 | Ubuntu, Debian, Mint, Pop!_OS | `.deb` | `sudo apt install ./kosidhar-protondrive-<version>-linux-amd64.deb` |
 | Fedora | `.rpm` | `sudo dnf install ./kosidhar-protondrive-<version>-linux-x86_64.rpm` |
 | Arch, Manjaro | `.tar.gz` | `makepkg -si` with that release's PKGBUILD ([how](docs/INSTALL.md#arch-linux-and-manjaro)) |
-| AppImage | The same as the package for your desktop: on first run it sets up Dolphin's menu and, on Plasma 6, its status icons, and the Files and Nemo extensions when `nautilus-python` or `nemo-python` is installed (see [INSTALL](docs/INSTALL.md#appimage-any-distribution-nothing-to-install)) |
+| AppImage | The same as the package for your desktop: on first run it sets up Dolphin's menu and, on Plasma 5 and 6, its status icons, and the Files and Nemo extensions when `nautilus-python` or `nemo-python` is installed (see [INSTALL](docs/INSTALL.md#appimage-any-distribution-nothing-to-install)) |
 | Anything else | `.AppImage` | `chmod +x` it, then run it |
 | Anything else, installed | `.tar.gz` | `./install.sh --user` from the extracted folder |
 
@@ -81,7 +81,7 @@ The install guide also covers each package in detail, and how to uninstall safel
 | :--- | :--- |
 | GNOME (Files) | Everything: the drive, the status icons and the right-click menu |
 | Cinnamon (Nemo) | The drive, the app, the status icons and the right-click menu (needs `nemo-python`) |
-| KDE Plasma (Dolphin) | The drive, the app, the right-click menu in a **Proton Drive** submenu, and on Plasma 6 the status icons, with every install. After the AppImage or `install.sh --user`, Dolphin shows them after you log out and back in |
+| KDE Plasma (Dolphin) | The drive, the app, the right-click menu in a **Proton Drive** submenu, and on Plasma 5 and 6 the status icons, with every install. After the AppImage or `install.sh --user`, Dolphin shows them after you log out and back in |
 | Anything else | The drive as a folder, the app, and the tray icon where the desktop supports one |
 
 It's used every day on GNOME. Other desktops are less tested, so reports are very welcome.

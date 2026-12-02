@@ -1,4 +1,5 @@
 // The daemon client against a fake daemon: GET requests and the event stream with its reconnects.
+#include "failonwarning.h"
 #include "daemonclient.h"
 #include "fakedaemon.h"
 
@@ -46,7 +47,8 @@ class TestDaemonClient : public QObject {
     Q_OBJECT
 
 private Q_SLOTS:
-    void init() { QTest::failOnWarning(QRegularExpression(QStringLiteral(".*"))); }
+    void init() { failOnAnyWarning(); }
+    void cleanup() { checkNoWarnings(); }
 
     void getReturnsTheJsonBodyAndSendsTheExactRequest() {
         FakeDaemon d;
@@ -143,7 +145,7 @@ private Q_SLOTS:
                                                       QFileDevice::ReadGroup | QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::ExeOther));
         d.setReply("/x", "{}");
         DaemonClient c(d.socketPath(), getuid(), quick());
-        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("isn't private to you")));  // exactly one
+        ignoreWarning(QRegularExpression(QStringLiteral("isn't private to you")));  // exactly one
         Got g;
         getAndWait(c, "/x", g);
         QVERIFY(!g.body.has_value());

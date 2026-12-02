@@ -216,7 +216,7 @@ private:
 
     bool parseChunkEnd() {
         if (avail() < 2) return false;
-        if (m_buf[m_pos] != '\r' || m_buf[m_pos + 1] != '\n') return fail(QStringLiteral("Malformed chunk"));
+        if (m_buf.at(m_pos) != '\r' || m_buf.at(m_pos + 1) != '\n') return fail(QStringLiteral("Malformed chunk"));
         m_pos += 2;
         setPhase(Phase::ChunkSize);
         return true;

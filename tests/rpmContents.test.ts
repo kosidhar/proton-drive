@@ -111,6 +111,34 @@ describe('the packages own only their own folders (#548)', () => {
         expect(entries.filter((e) => e.type === 'dir' && e.dst.startsWith('/usr/lib'))).toEqual([]);
     });
 
+    test('a staged Plasma 5 plugin goes to Debian\'s and Fedora\'s Qt 5 folders, never Arch\'s, and owns no folder (#617)', () => {
+        stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
+        const KF5 = 'kf5/overlayicon/protondrive_overlay.so';
+        put(`usr/lib/qt6/plugins/${PLUGIN}`);
+        put(`usr/lib/qt5/plugins/${KF5}`);
+
+        const entries = contents('x86_64-linux-gnu');
+        const src5 = path.join(stage, `usr/lib/qt5/plugins/${KF5}`);
+        const src6 = path.join(stage, `usr/lib/qt6/plugins/${PLUGIN}`);
+        const plugins = entries.filter((e) => e.dst.endsWith('protondrive_overlay.so'));
+        expect(plugins.map((e) => ({ dst: e.dst, packager: e.packager, src: e.src, mode: modeOf(e) })).sort((a, b) => a.dst.localeCompare(b.dst))).toEqual([
+            { dst: `/usr/lib/x86_64-linux-gnu/qt5/plugins/${KF5}`, packager: 'deb', src: src5, mode: '0644' },
+            { dst: `/usr/lib/x86_64-linux-gnu/qt6/plugins/${PLUGIN}`, packager: 'deb', src: src6, mode: '0644' },
+            { dst: `/usr/lib64/qt5/plugins/${KF5}`, packager: 'rpm', src: src5, mode: '0644' },
+            { dst: `/usr/lib64/qt6/plugins/${PLUGIN}`, packager: 'rpm', src: src6, mode: '0644' },
+        ]);
+        expect(entries.filter((e) => e.type === 'dir' && e.dst.startsWith('/usr/lib'))).toEqual([]);
+    });
+
+    test('a staged Plasma 5 plugin without a triplet is refused (#617)', () => {
+        stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
+        put('usr/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so');
+        const r = run();
+        expect(r.exitCode).toBe(1);
+        expect(r.stdout.toString()).toBe('');
+        expect(r.stderr.toString()).toContain('multiarch triplet');
+    });
+
     test('the Debian folder follows the build\'s triplet', () => {
         stage = path.join(mkdtempSync(path.join(os.tmpdir(), 'nfpm-contents-')), 'root');
         put(`usr/lib/qt6/plugins/${PLUGIN}`);

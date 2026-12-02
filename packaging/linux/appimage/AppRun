@@ -58,6 +58,9 @@ integrate_file_managers() {
   qs="$config/plasma-workspace/env/protondrive-qt-plugins.sh"
   ap="$HERE/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
   as="$share/protondrive/protondrive-qt-plugins.sh"
+  # Its Plasma 5 build (#617), under ~/.local/lib/qt5
+  qp5="$HOME/.local/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+  ap5="$HERE/usr/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
   [ -n "$user_install" ] && return 0
   if [ -n "$system_install" ]; then
     n=nautilus-python/extensions/kosidhar_protondrive_nautilus.py
@@ -69,6 +72,7 @@ integrate_file_managers() {
     done
     take_back "$km" ""
     take_back "$qp" "$ap" "$HOME"
+    take_back "$qp5" "$ap5" "$HOME"
     take_back "$qs" "$as" "$config"
     [ -L "$rec" ] || rm -f "$rec"
     return 0
@@ -146,45 +150,67 @@ $1"; }
     done
   fi
 
-  # Dolphin's status icons, where KDE's libraries are here. A packaged plugin makes ours a stale
-  # copy that would come first on QT_PLUGIN_PATH, and a Qt older than 6.8 can't load it, so then
-  # both are taken back. The record is one path per line: a newline in either folder's name means
-  # none of this.
-  # Qt tags its symbols with the minor version that added them, and the plugin needs Qt 6.8's
-  # (#615): a Qt 6 without that tag is older. One with no tags at all gets the benefit of the doubt.
-  qt6_too_old() {
-    for f in "$host"/usr/lib/x86_64-linux-gnu/libQt6Core.so.6 "$host"/usr/lib64/libQt6Core.so.6 \
-      "$host"/usr/lib/libQt6Core.so.6 "$host"/usr/local/lib*/libQt6Core.so.6; do
+  # Dolphin's status icons: the Plasma 6 plugin where KF6's KIOCore is, the Plasma 5 one (#617) where KF5's KIOWidgets
+  # is. A packaged plugin makes ours a stale copy that would come first on QT_PLUGIN_PATH, and a Qt too old can't load
+  # it, so then that copy is taken back. The login script is there while either copy is. The record is one path per
+  # line: a newline in either folder's name means none of this.
+  # Qt tags its symbols with the minor version that added them (#615): $1 the Qt Core library, $2 its first tag, $3
+  # the one the plugin needs. A Qt with tags but not that one is older; one with no tags at all gets the benefit of
+  # the doubt.
+  qt_too_old() {
+    for f in "$host"/usr/lib/x86_64-linux-gnu/$1 "$host"/usr/lib64/$1 "$host"/usr/lib/$1 "$host"/usr/local/lib*/$1; do
       [ -e "$f" ] || continue
-      grep -qaF 'Qt_6.0' "$f" && ! grep -qaF 'Qt_6.8' "$f"
+      grep -qaF "$2" "$f" && ! grep -qaF "$3" "$f"
       return
     done
     return 1
   }
-  packaged_plugin() {
-    for f in "$host"/usr/lib/*-linux-gnu/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
-      "$host"/usr/lib64/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
-      "$host"/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so; do
+  packaged_plugin() { # $1: 6 or 5
+    for f in "$host"/usr/lib/*-linux-gnu/qt$1/plugins/kf$1/overlayicon/protondrive_overlay.so \
+      "$host"/usr/lib64/qt$1/plugins/kf$1/overlayicon/protondrive_overlay.so \
+      "$host"/usr/lib/qt$1/plugins/kf$1/overlayicon/protondrive_overlay.so; do
       [ -e "$f" ] && return 0
     done
     return 1
+  }
+  # One version's plugin: $1 6 or 5, $2 its KIO library, $3 our copy, $4 the AppImage's, $5 Qt Core, $6 the tag the
+  # plugin needs. True when our copy is in place afterwards.
+  place_plugin() {
+    has_lib "$2" && [ -f "$4" ] || return 1
+    if packaged_plugin "$1" || qt_too_old "$5" "Qt_$1.0" "$6"; then
+      take_back "$3" "$4" "$HOME"
+      mine="$(printf '%s\n' "$mine" | grep -vxF -e "$3")"
+      return 1
+    fi
+    own_put "$4" "$3" 644
   }
   case "$HOME$config" in
     *'
 '*) ;;
     *)
-      if has_lib 'libKF6KIOCore.so.6' && [ -f "$ap" ] && [ -f "$as" ]; then
-        if packaged_plugin || qt6_too_old; then
-          take_back "$qp" "$ap" "$HOME"
-          take_back "$qs" "$as" "$config"
-          mine="$(printf '%s\n' "$mine" | grep -vxF -e "$qp" -e "$qs")"
-        elif own_put "$ap" "$qp" 644; then
+      if [ -f "$as" ] && { has_lib 'libKF6KIOCore.so.6' || has_lib 'libKF5KIOWidgets.so.5'; }; then
+        in6=
+        in5=
+        place_plugin 6 'libKF6KIOCore.so.6' "$qp" "$ap" 'libQt6Core.so.6' 'Qt_6.8' && in6=1
+        place_plugin 5 'libKF5KIOWidgets.so.5' "$qp5" "$ap5" 'libQt5Core.so.5' 'Qt_5.15' && in5=1
+        if [ -n "$in6$in5" ]; then
           fresh=1
           [ -e "$qs" ] && fresh=
-          if own_put "$as" "$qs" 644 && [ -n "$fresh" ] && [ "${KDE_SESSION_VERSION-}" = 6 ] && command -v notify-send >/dev/null; then
+          # Told only in a Plasma session whose own plugin is in place
+          notify=
+          case "${KDE_SESSION_VERSION-}" in
+            6) notify="$in6" ;;
+            5) notify="$in5" ;;
+          esac
+          if own_put "$as" "$qs" 644 && [ -n "$fresh" ] && [ -n "$notify" ] && command -v notify-send >/dev/null; then
             # In the background: a notification server that isn't up yet must not hold the app's start
             notify-send --app-name="Proton Drive" -- "Dolphin's sync status icons" "Dolphin shows them after you log out and back in." >/dev/null 2>&1 &
           fi
+        elif [ ! -e "$qp" ] && [ ! -L "$qp" ] && [ ! -e "$qp5" ] && [ ! -L "$qp5" ]; then
+          # Neither copy is there. Something else at either path (a symlink, a file we didn't write) keeps the
+          # script, as before: it may be what puts that copy on QT_PLUGIN_PATH
+          take_back "$qs" "$as" "$config"
+          mine="$(printf '%s\n' "$mine" | grep -vxF -e "$qs")"
         fi
       fi
       ;;

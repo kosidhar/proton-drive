@@ -173,7 +173,8 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
     test("a plugin that won't load reaches the load message, and a bad tarball is a FAIL, not an abort (#593)", () => {
         const sh = read('packaging/linux/verify-release.sh');
         // The checker exits 1 on plugin-bad; as the container's last command that would read as "installing failed"
-        expect(sh.match(/^\s*python3 \/check-dolphin-plugin\.py \|\| true$/gm)?.length).toBe(5);
+        // Five for Plasma 6, two more for Plasma 5's .deb and --system (#617); the user steps share theirs
+        expect(sh.match(/^\s*python3 \/check-dolphin-plugin\.py \|\| true$/gm)?.length).toBe(7);
         expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
         // A missing or corrupt tarball must print FAIL and set failed=1 rather than abort under set -e
         expect(sh).not.toMatch(/^tar_listing="\$\(tar -tzf/m);
@@ -259,5 +260,99 @@ describe("the release check proves Dolphin's plugin ships and loads (#593)", () 
         // Every checker run keeps its `|| true`, and none is bare
         expect(sh).not.toMatch(/^\s*python3 \/check-dolphin-plugin\.py$/m);
         expect(sh).not.toMatch(/python3 \/check-dolphin-plugin\.py(?! \|\| true)/);
+    });
+
+    describe('the release check covers Plasma 5 (#617)', () => {
+        const sh = () => read('packaging/linux/verify-release.sh');
+        const between = (text: string, from: string, to: string) => {
+            const a = text.indexOf(from);
+            expect(a).toBeGreaterThan(-1);
+            const b = text.indexOf(to, a + from.length);
+            return text.slice(a, b === -1 ? undefined : b);
+        };
+
+        test('names the Plasma 5 paths and image', () => {
+            for (const part of [
+                'PLUGIN_KF5_IMAGE="${PLUGIN_KF5_IMAGE:-debian:12}"',
+                'PLUGIN5_TAR_PATH="$TAR_DIR/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"',
+                'PLUGIN5_DEB_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins/kf5/overlayicon/protondrive_overlay.so',
+                'PLUGIN5_RPM_PATH=/usr/lib64/qt5/plugins/kf5/overlayicon/protondrive_overlay.so',
+                'USER_PLUGIN5_REL=.local/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so',
+                'KF5_PACKAGES="python3-pyqt5 libkf5kiowidgets5"',
+                'KF6_PACKAGES="python3-pyqt6 libkf6kiocore6"',
+            ]) {
+                expect(sh()).toContain(part);
+            }
+        });
+
+        test('step 1 holds the Plasma 5 plugin to the glibc limit too', () => {
+            const call = sh().split('\n').find((l) => l.includes('glibc-min.sh" '))!;
+            expect(call).toContain('"$unpacked$PLUGIN5_DEB_PATH"');
+        });
+
+        test('the tarball must carry the Plasma 5 plugin', () => {
+            expect(sh()).toMatch(/if grep -Fqx "\$PLUGIN5_TAR_PATH" <<<"\$\{tar_listing-\}"; then/);
+        });
+
+        test('the .deb and the .rpm list both plugins, each in its Qt folder', () => {
+            const text = sh();
+            expect(text).toContain('[ "$files" = "$(printf \'%s\\n\' "$PLUGIN5_DEB_PATH" "$PLUGIN_DEB_PATH")" ]');
+            expect(text).toContain('[ "$files" = "$(printf \'%s\\n\' "$PLUGIN5_RPM_PATH" "$PLUGIN_RPM_PATH")" ]');
+        });
+
+        test('Debian 12 loads the .deb\'s Plasma 5 plugin with Qt 5', () => {
+            const step = between(sh(), 'installing $DEB with PyQt5 and KIOWidgets', '==>');
+            for (const part of ['"$PLUGIN_KF5_IMAGE"', '-e QT_MAJOR=5', '$KF5_PACKAGES', 'grep -qx "plugin-ok: $PLUGIN5_DEB_PATH" <<<"$out"']) {
+                expect(step).toContain(part);
+            }
+        });
+
+        test("Debian 12 runs the tarball's install.sh --system for Plasma 5, without the Qt 6 hint", () => {
+            const step = between(sh(), "running the tarball's install.sh --system (Plasma 5)", '==>');
+            for (const part of [
+                '"$PLUGIN_KF5_IMAGE"',
+                '-e QT_MAJOR=5',
+                './install.sh --system',
+                './install.sh --system --uninstall',
+                'grep -qx "plugin-ok: $PLUGIN5_DEB_PATH" <<<"$out"',
+                '! grep -Fq "$SKIP_LINE" <<<"$out"',
+                'grep -qx "plugin-removed" <<<"$out"',
+            ]) {
+                expect(step).toContain(part);
+            }
+        });
+
+        test('Debian 12 runs the tarball --user and the AppImage as a user, and Qt 5 loads the user copy', () => {
+            const text = sh();
+            expect(text).toContain('USER_PLUGIN5_EXPECTED="/home/$USER_NAME/$USER_PLUGIN5_REL"');
+            const tar = between(text, 'as a user (tarball --user, Plasma 5)...', '==>');
+            for (const part of [
+                'run_as_user "$PLUGIN_KF5_IMAGE" "$KF5_PACKAGES" 5 "$USER_PLUGIN5_REL" "$TAR_USER_SCRIPT"',
+                'grep -qx "plugin-ok: $USER_PLUGIN5_EXPECTED" <<<"$out"',
+                'grep -qx "uninstall: exit 0" <<<"$out"',
+                'grep -qx "removed: $USER_PLUGIN5_EXPECTED" <<<"$out"',
+                'grep -qx "removed: /home/$USER_NAME/$USER_SCRIPT_REL" <<<"$out"',
+            ]) {
+                expect(tar).toContain(part);
+            }
+            const app = between(text, 'as a user (AppImage, Plasma 5)...', 'if [ "$failed" = 0 ]');
+            for (const part of [
+                'run_as_user "$PLUGIN_KF5_IMAGE" "$KF5_PACKAGES" 5 "$USER_PLUGIN5_REL" "$APPIMAGE_USER_SCRIPT"',
+                'grep -qx "app: protondrive-gui $VERSION" <<<"$out"',
+                'grep -qx "plugin-ok: $USER_PLUGIN5_EXPECTED" <<<"$out"',
+            ]) {
+                expect(app).toContain(part);
+            }
+            // The Plasma 6 user steps keep their image and packages
+            expect(text).toContain('run_as_user "$PLUGIN_DEB_IMAGE" "$KF6_PACKAGES" 6 "$USER_PLUGIN_REL" "$TAR_USER_SCRIPT"');
+            expect(text).toContain('run_as_user "$PLUGIN_DEB_IMAGE" "$KF6_PACKAGES" 6 "$USER_PLUGIN_REL" "$APPIMAGE_USER_SCRIPT"');
+        });
+
+        test('the checker loads with PyQt5 from kf5 when QT_MAJOR is 5', () => {
+            const src = read('packaging/linux/check-dolphin-plugin.py');
+            for (const part of ['QT_MAJOR', 'PyQt5', '"kf5"', 'PyQt6', '"kf6"']) {
+                expect(src).toContain(part);
+            }
+        });
     });
 });

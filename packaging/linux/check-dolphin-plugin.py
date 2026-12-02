@@ -10,17 +10,27 @@ Prints one line and exits:
   plugin-bad: <reason>   exit 1
 
 Needs PyQt6 and KIOCore (the library that holds KOverlayIconPlugin), so run it in a container that has them.
+
+With QT_MAJOR=5 in its environment it checks the Plasma 5 build instead (#617), the way Plasma 5's Dolphin finds it:
+with PyQt5, in `kf5/overlayicon`. That needs PyQt5 and KF5's KIOWidgets, where KF5 keeps KOverlayIconPlugin.
 """
 import os
 import sys
 
-from PyQt6.QtCore import QCoreApplication, QPluginLoader
+if os.environ.get("QT_MAJOR") == "5":
+    from PyQt5.QtCore import QCoreApplication, QPluginLoader
+
+    KF = "kf5"
+else:
+    from PyQt6.QtCore import QCoreApplication, QPluginLoader
+
+    KF = "kf6"
 
 
 def main() -> int:
     app = QCoreApplication(sys.argv)  # noqa: F841 (Qt wants one before it loads plugins)
     folders = QCoreApplication.libraryPaths()
-    candidates = [os.path.join(f, "kf6", "overlayicon", "protondrive_overlay.so") for f in folders]
+    candidates = [os.path.join(f, KF, "overlayicon", "protondrive_overlay.so") for f in folders]
     path = next((c for c in candidates if os.path.isfile(c)), None)
     if path is None:
         print(f"plugin-bad: not in any of Qt's plugin folders: {', '.join(folders)}")

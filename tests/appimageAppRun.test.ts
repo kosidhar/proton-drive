@@ -25,6 +25,7 @@ const NEMO = 'nemo-python/extensions/proton_drive_nemo.py';
 const PLUGIN_DIR = 'qt6/plugins/kf6/overlayicon';
 const PLUGIN = 'protondrive_overlay.so';
 const QT_SCRIPT = 'protondrive-qt-plugins.sh';
+const PLUGIN_DIR5 = 'qt5/plugins/kf5/overlayicon';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -109,6 +110,8 @@ function fakeAppDir(): Env {
     // Dolphin's status icons: the plugin and the Plasma login script, as the stage carries them
     mkdirSync(path.join(appDir, 'usr/lib', PLUGIN_DIR), { recursive: true });
     writeFileSync(path.join(appDir, 'usr/lib', PLUGIN_DIR, PLUGIN), 'fake plugin\n');
+    mkdirSync(path.join(appDir, 'usr/lib', PLUGIN_DIR5), { recursive: true });
+    writeFileSync(path.join(appDir, 'usr/lib', PLUGIN_DIR5, PLUGIN), 'fake Plasma 5 plugin\n');
     mkdirSync(path.join(share, 'protondrive'), { recursive: true });
     copyFileSync(
         path.join(ROOT, `linux/dolphin/${QT_SCRIPT}`),
@@ -193,10 +196,23 @@ function withQtCore(env: Env, minor: number): void {
     const tags = Array.from({ length: minor + 1 }, (_, i) => `Qt_6.${i}\0`).join('');
     writeFileSync(path.join(dir, 'libQt6Core.so.6'), `\x7fELF\0${tags}`);
 }
+/** Pretends the host has KF5's KIOWidgets, which tells the AppImage that Plasma 5's Dolphin is here (#617). */
+function withKf5(env: Env): void {
+    const dir = path.join(env.host, 'usr/lib/x86_64-linux-gnu');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'libKF5KIOWidgets.so.5'), '');
+}
+/** Pretends the host's Qt 5 is 5.<minor>, by its symbol tags (#617). */
+function withQt5Core(env: Env, minor: number): void {
+    const dir = path.join(env.host, 'usr/lib/x86_64-linux-gnu');
+    mkdirSync(dir, { recursive: true });
+    const tags = Array.from({ length: minor + 1 }, (_, i) => `Qt_5.${i}\0`).join('');
+    writeFileSync(path.join(dir, 'libQt5Core.so.5'), `\x7fELF\0${tags}`);
+}
 /** Pretends a package or `install.sh --user` is installed. */
 function withPackage(
     env: Env,
-    how: 'bin' | 'userbin' | 'kio' | 'nautilus' | 'nemo' | 'qt-deb' | 'qt-lib64' | 'qt-lib',
+    how: 'bin' | 'userbin' | 'kio' | 'nautilus' | 'nemo' | 'qt-deb' | 'qt-lib64' | 'qt-lib' | 'qt5-deb' | 'qt5-lib64' | 'qt5-lib',
 ): void {
     const put = (f: string) => {
         mkdirSync(path.dirname(f), { recursive: true });
@@ -210,8 +226,12 @@ function withPackage(
     if (how === 'qt-deb') put(path.join(env.host, 'usr/lib/x86_64-linux-gnu', PLUGIN_DIR, PLUGIN));
     if (how === 'qt-lib64') put(path.join(env.host, 'usr/lib64', PLUGIN_DIR, PLUGIN));
     if (how === 'qt-lib') put(path.join(env.host, 'usr/lib', PLUGIN_DIR, PLUGIN));
+    if (how === 'qt5-deb') put(path.join(env.host, 'usr/lib/x86_64-linux-gnu', PLUGIN_DIR5, PLUGIN));
+    if (how === 'qt5-lib64') put(path.join(env.host, 'usr/lib64', PLUGIN_DIR5, PLUGIN));
+    if (how === 'qt5-lib') put(path.join(env.host, 'usr/lib', PLUGIN_DIR5, PLUGIN));
 }
 const pluginPath = (env: Env) => path.join(env.home, '.local/lib', PLUGIN_DIR, PLUGIN);
+const pluginPath5 = (env: Env) => path.join(env.home, '.local/lib', PLUGIN_DIR5, PLUGIN);
 const scriptPath = (env: Env, config?: string) =>
     path.join(config ?? path.join(env.home, '.config'), 'plasma-workspace/env', QT_SCRIPT);
 const staged = (env: Env, rel: string) => readFileSync(path.join(env.appDir, 'usr', rel));
@@ -666,6 +686,143 @@ describe('AppImage AppRun', () => {
         const record = readFileSync(recordPath(env), 'utf8');
         expect(record).not.toContain(PLUGIN);
         expect(record).not.toContain(QT_SCRIPT);
+    });
+
+    const recordLines = (env: Env) => readFileSync(recordPath(env), 'utf8').trim().split('\n');
+
+    test("(s9) a Plasma 6 copy the AppImage can't place (a symlink there) leaves its login script alone, as before (#617)", async () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(scriptPath(env))).toBe(true);
+        // Someone points the plugin path at their own build
+        const own = path.join(env.home, 'my-build', PLUGIN);
+        mkdirSync(path.dirname(own), { recursive: true });
+        writeFileSync(own, 'my own build\n');
+        rmSync(pluginPath(env));
+        symlinkSync(own, pluginPath(env));
+        run(env, [], { APPIMAGE: ai });
+        expect(readFileSync(pluginPath(env), 'utf8')).toBe('my own build\n');
+        expect(existsSync(scriptPath(env))).toBe(true);
+        expect(recordLines(env)).toContain(scriptPath(env));
+    });
+
+    test('(p1) KF5 alone: the Plasma 5 copy and the script, with one notification in a Plasma 5 session (#617)', async () => {
+        const env = fakeAppDir();
+        withKf5(env);
+        run(env, [], { APPIMAGE: appImage(), KDE_SESSION_VERSION: '5' });
+        expect(readFileSync(pluginPath5(env))).toEqual(staged(env, `lib/${PLUGIN_DIR5}/${PLUGIN}`));
+        expect(statSync(pluginPath5(env)).mode & 0o777).toBe(0o644);
+        expect(readFileSync(scriptPath(env))).toEqual(staged(env, `share/protondrive/${QT_SCRIPT}`));
+        expect(existsSync(pluginPath(env))).toBe(false);
+        expect(recordLines(env)).toContain(pluginPath5(env));
+        expect(recordLines(env)).toContain(scriptPath(env));
+        expect(await notified(env)).toEqual([NOTIFY]);
+    });
+
+    test('(p2) KF5 alone in a Plasma 6 session: both files, no notification (#617)', async () => {
+        const env = fakeAppDir();
+        withKf5(env);
+        run(env, [], { APPIMAGE: appImage(), KDE_SESSION_VERSION: '6' });
+        expect(existsSync(pluginPath5(env))).toBe(true);
+        expect(existsSync(scriptPath(env))).toBe(true);
+        expect(await quiet(env)).toEqual([]);
+    });
+
+    test('(p3) KF5 and KF6: both copies, one script, one notification (#617)', async () => {
+        const env = fakeAppDir();
+        withKf5(env);
+        withKf6(env);
+        run(env, [], { APPIMAGE: appImage() });
+        expect(existsSync(pluginPath(env))).toBe(true);
+        expect(existsSync(pluginPath5(env))).toBe(true);
+        expect(existsSync(scriptPath(env))).toBe(true);
+        expect(await notified(env)).toEqual([NOTIFY]);
+    });
+
+    for (const how of ['qt5-deb', 'qt5-lib64', 'qt5-lib'] as const) {
+        test(`(p4) a package's KF6 plugin takes back only the KF6 copy; then one in ${how} takes the rest (#617)`, async () => {
+            const env = fakeAppDir();
+            withKf5(env);
+            withKf6(env);
+            const ai = appImage();
+            run(env, [], { APPIMAGE: ai });
+            withPackage(env, 'qt-deb');
+            run(env, [], { APPIMAGE: ai });
+            expect(existsSync(pluginPath(env))).toBe(false);
+            expect(existsSync(pluginPath5(env))).toBe(true);
+            expect(existsSync(scriptPath(env))).toBe(true);
+            expect(recordLines(env)).not.toContain(pluginPath(env));
+            expect(recordLines(env)).toContain(pluginPath5(env));
+            withPackage(env, how);
+            run(env, [], { APPIMAGE: ai });
+            expect(existsSync(pluginPath5(env))).toBe(false);
+            expect(existsSync(scriptPath(env))).toBe(false);
+            const record = readFileSync(recordPath(env), 'utf8');
+            expect(record).not.toContain(PLUGIN);
+            expect(record).not.toContain(QT_SCRIPT);
+        });
+    }
+
+    test('(p5) a record from a KF6-only run gains the KF5 lines and keeps the KF6 ones (#617)', async () => {
+        const env = fakeAppDir();
+        withKf6(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        expect(recordLines(env)).toContain(pluginPath(env));
+        withKf5(env);
+        run(env, [], { APPIMAGE: ai });
+        const lines = recordLines(env);
+        expect(lines).toContain(pluginPath(env));
+        expect(lines).toContain(pluginPath5(env));
+        expect(lines).toContain(scriptPath(env));
+        expect(existsSync(pluginPath(env))).toBe(true);
+        expect(existsSync(pluginPath5(env))).toBe(true);
+    });
+
+    test('(p6) Qt 5 older than 5.15: no Plasma 5 copy, and an earlier one is taken back (#617)', async () => {
+        const env = fakeAppDir();
+        withKf5(env);
+        withQt5Core(env, 14);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai, KDE_SESSION_VERSION: '5' });
+        expect(existsSync(pluginPath5(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        expect(await quiet(env)).toEqual([]);
+        withQt5Core(env, 15);
+        run(env, [], { APPIMAGE: ai, KDE_SESSION_VERSION: '5' });
+        expect(existsSync(pluginPath5(env))).toBe(true);
+        expect(existsSync(scriptPath(env))).toBe(true);
+        withQt5Core(env, 14);
+        run(env, [], { APPIMAGE: ai, KDE_SESSION_VERSION: '5' });
+        expect(existsSync(pluginPath5(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        const record = readFileSync(recordPath(env), 'utf8');
+        expect(record).not.toContain(PLUGIN);
+        expect(record).not.toContain(QT_SCRIPT);
+    });
+
+    test('(p7) a system install takes back the Plasma 5 copy too (#617)', async () => {
+        const env = fakeAppDir();
+        withKf5(env);
+        const ai = appImage();
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath5(env))).toBe(true);
+        withPackage(env, 'bin');
+        run(env, [], { APPIMAGE: ai });
+        expect(existsSync(pluginPath5(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+    });
+
+    test('(p8) a --user install is left alone: no Plasma 5 copy (#617)', async () => {
+        const env = fakeAppDir();
+        withKf5(env);
+        withPackage(env, 'userbin');
+        run(env, [], { APPIMAGE: appImage(), KDE_SESSION_VERSION: '5' });
+        expect(existsSync(pluginPath5(env))).toBe(false);
+        expect(existsSync(scriptPath(env))).toBe(false);
+        expect(await quiet(env)).toEqual([]);
     });
 
     for (const how of ['qt-deb', 'qt-lib64', 'qt-lib'] as const) {

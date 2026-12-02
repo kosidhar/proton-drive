@@ -96,6 +96,15 @@ if [ ! -f "$PLUGIN" ]; then
   fi
   echo "warning: release/protondrive_overlay.so is missing, so the packages have no Dolphin status icons" >&2
 fi
+# Its Plasma 5 build (Qt 5, KF5, #617): a release build always has it, a --native one never does
+PLUGIN_KF5="$ROOT/release/protondrive_overlay_kf5.so"
+if [ ! -f "$PLUGIN_KF5" ]; then
+  if [ "$NATIVE" = 0 ]; then
+    echo "error: release/protondrive_overlay_kf5.so is missing: build without --skip-build" >&2
+    exit 1
+  fi
+  echo "warning: release/protondrive_overlay_kf5.so is missing, so the packages have no Dolphin status icons for Plasma 5" >&2
+fi
 
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
@@ -111,6 +120,11 @@ strip "$STAGE/usr/bin/protondrive-gui" "$STAGE/usr/bin/protondrive-vfs" 2>/dev/n
 if [ -f "$PLUGIN" ]; then
   install -Dm644 "$PLUGIN" "$STAGE/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so"
   strip --strip-unneeded "$STAGE/usr/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so" 2>/dev/null || true
+fi
+# Its Plasma 5 build, from Ubuntu 22.04: in Qt 5's folders (#617). Arch's PKGBUILD leaves it out
+if [ -f "$PLUGIN_KF5" ]; then
+  install -Dm644 "$PLUGIN_KF5" "$STAGE/usr/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so"
+  strip --strip-unneeded "$STAGE/usr/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so" 2>/dev/null || true
 fi
 
 # The packages declare the newest glibc any of their binaries needs (nfpm.yaml), which must not pass $GLIBC_LIMIT
