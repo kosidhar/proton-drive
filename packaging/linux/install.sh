@@ -102,21 +102,15 @@ WARNING
 # without repeats. Nothing is printed when there is no Qt 6. Dolphin's status icons plugin goes in the first one.
 qt6_plugin_dirs() {
   local seen="" tool dir
+  local -a candidates=()
   for tool in qtpaths6 qtpaths-qt6; do
     command -v "$tool" >/dev/null 2>&1 || continue
     dir="$("$tool" --query QT_INSTALL_PLUGINS 2>/dev/null)" || continue
-    case "$dir" in /*) ;; *) continue ;; esac
-    [ -d "$dir" ] || continue
-    case "
-$seen
-" in *"
-$dir
-"*) continue ;; esac
-    seen="$seen
-$dir"
-    echo "$dir"
+    case "$dir" in /*) candidates+=("$dir") ;; esac
   done
-  for dir in /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do
+  # This machine's own architecture first: with a foreign one's Qt installed too, the glob would sort it ahead
+  candidates+=("/usr/lib/$(uname -m)-linux-gnu/qt6/plugins" /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins)
+  for dir in "${candidates[@]}"; do
     [ -d "$dir" ] || continue
     case "
 $seen
@@ -142,6 +136,7 @@ install_dolphin_plugin() {
       echo "    Dolphin's status icons: $plugin_dir/kf6/overlayicon/protondrive_overlay.so"
     else
       echo "    Qt 6 isn't installed, so Dolphin's status icons were skipped"
+      echo "    Run this again after installing Dolphin to add them."
     fi
   fi
 }

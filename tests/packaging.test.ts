@@ -615,24 +615,37 @@ describe("install.sh and Dolphin's status icons plugin (#593)", () => {
         );
     });
 
+    test('the --user uninstall leaves the system plugin alone: the removal loop sits inside the system-mode block', () => {
+        // Outside the guard, a --user uninstall would fail on a root-owned file under `set -e` and never reach warn_about_store
+        expect(sh).toMatch(
+            /\n  if \[ "\$MODE" = "system" \]; then\n    for \w+ in \$\(qt6_plugin_dirs\); do\n      rm -f "\$\w+\/kf6\/overlayicon\/protondrive_overlay\.so"\n    done\n  fi\n/,
+        );
+    });
+
+    test('the skip message says how to get the icons later', () => {
+        expect(sh).toMatch(
+            /Qt 6 isn't installed, so Dolphin's status icons were skipped"\n\s*echo "    Run this again after installing Dolphin to add them\."/,
+        );
+    });
+
     describe('qt6_plugin_dirs', () => {
         const fn = /^qt6_plugin_dirs\(\) \{\n[\s\S]*?^\}$/m.exec(sh)?.[0] ?? '';
 
         function run(tmp: string, fakes: Record<string, string>): string[] {
-            // A fresh PATH folder holding only the fakes (the function calls no other tool), so a real qtpaths6
-            // on this machine can't answer
+            // A fresh PATH folder holding only the fakes and uname, so a real qtpaths6 on this machine can't answer
             const bin = mkdtempSync(path.join(tmp, 'bin-'));
+            symlinkSync(Bun.which('uname')!, path.join(bin, 'uname'));
             for (const [name, body] of Object.entries(fakes)) put(path.join(bin, name), body, 0o755);
             const r = Bun.spawnSync(['/bin/bash', '-c', `${fn}\nqt6_plugin_dirs`], { env: { PATH: bin } });
             return r.stdout.toString().split('\n').filter(Boolean);
         }
 
-        // The folders the function falls back to that exist here, from the same three globs
+        // The folders the function falls back to that exist here: this machine's architecture first, then the glob
         const fallbacks = (): string[] =>
             Bun.spawnSync([
                 'bash',
                 '-c',
-                'for d in /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do [ -d "$d" ] && echo "$d"; done; true',
+                'for d in "/usr/lib/$(uname -m)-linux-gnu/qt6/plugins" /usr/lib/*-linux-gnu/qt6/plugins /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do [ -d "$d" ] && echo "$d"; done | awk \'!s[$0]++\'; true',
             ])
                 .stdout.toString()
                 .split('\n')
@@ -649,11 +662,16 @@ describe("install.sh and Dolphin's status icons plugin (#593)", () => {
                 expect(run(tmp, { qtpaths6: `#!/bin/sh\necho ${path.join(tmp, 'nope')}\n` })).toEqual(fallbacks());
                 // Neither tool: only the usual places (nothing at all without Qt 6)
                 expect(run(tmp, {})).toEqual(fallbacks());
-                // qtpaths6 naming a usual place doesn't list it twice
+                // Both tools naming the same folder, which a usual place also is, lists it once
+                const same = `#!/bin/sh\necho ${plugins}\n`;
+                expect(run(tmp, { qtpaths6: same, 'qtpaths-qt6': same })).toEqual([plugins, ...fallbacks()]);
+                // A usual place named by qtpaths6 isn't listed again by the fallbacks
                 const usual = fallbacks()[0];
                 if (usual) {
                     expect(run(tmp, { 'qtpaths-qt6': `#!/bin/sh\necho ${usual}\n` })).toEqual(fallbacks());
                 }
+                // This machine's architecture comes first among the fallbacks, ahead of the glob
+                expect(fn).toContain('/usr/lib/$(uname -m)-linux-gnu/qt6/plugins');
             } finally {
                 rmSync(tmp, { recursive: true, force: true });
             }
