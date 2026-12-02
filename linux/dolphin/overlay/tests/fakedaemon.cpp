@@ -16,7 +16,7 @@ FakeDaemon::FakeDaemon(QObject *parent) : QObject(parent) {
 
 FakeDaemon::~FakeDaemon() {
     // The connections' handlers use our members, so they go while those are still alive
-    qDeleteAll(m_server.findChildren<QLocalSocket *>(Qt::FindDirectChildrenOnly));
+    qDeleteAll(m_server.findChildren<QLocalSocket *>(QString(), Qt::FindDirectChildrenOnly));
 }
 
 QString FakeDaemon::folder() const { return m_dir.filePath(QStringLiteral("protondrive")); }

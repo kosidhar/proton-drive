@@ -1,5 +1,6 @@
 // The built module must load the way Dolphin loads overlay plugins, never hold Dolphin up, and hand it the emblems.
 // Every plugin here is made with XDG_RUNTIME_DIR set to a temporary folder first, so none aims at a real daemon.
+#include "failonwarning.h"
 #include "fakedaemon.h"
 
 #include <KOverlayIconPlugin>
@@ -43,7 +44,8 @@ const QByteArray kRoot = R"({"syncDir":"/home/u/ProtonDrive","mode":"plain","mou
 class TestPluginLoads : public QObject {
     Q_OBJECT
 private Q_SLOTS:
-    void init() { QTest::failOnWarning(QRegularExpression(QStringLiteral(".*"))); }
+    void init() { failOnAnyWarning(); }
+    void cleanup() { checkNoWarnings(); }
 
     void loadsAsAnOverlayPlugin() {
         const KPluginMetaData md(QStringLiteral(PLUGIN_PATH));  // how Dolphin finds it in kf6/overlayicon

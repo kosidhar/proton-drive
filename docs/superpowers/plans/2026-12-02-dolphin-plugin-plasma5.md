@@ -29,7 +29,7 @@ from `main` (069e7e0). The last commit says `Fixes #617`.
   - release build output: `release/protondrive_overlay_kf5.so`
 - **Floors:** Qt 5.15 and KF5 5.92. Built in `ubuntu:22.04` pinned by digest, and the plugin's glibc need must not pass
   2.35.
-- **KF5 detection:** a library folder holding `libKF5KIOCore.so.5`. Its `qt5/plugins` is Qt 5's plugin folder, and its
+- **KF5 detection:** a library folder holding `libKF5KIOWidgets.so.5`. Its `qt5/plugins` is Qt 5's plugin folder, and its
   `libQt5Core.so.5` is checked for the `Qt_5.15` tag: a library that has `Qt_5.0` but not `Qt_5.15` is too old. Folders
   searched, in order: `$host/usr/lib/$(uname -m)-linux-gnu`, `$host/usr/lib/*-linux-gnu`, `$host/usr/lib64`,
   `$host/usr/lib`. Here `$host` is `PROTONDRIVE_HOST_ROOT` (the test hook).
@@ -159,7 +159,7 @@ from `main` (069e7e0). The last commit says `Fixes #617`.
 **Interfaces:**
 - Consumes: the tarball path (Task 2) and `release/protondrive_overlay_kf5.so` (Task 1).
 - Produces:
-  - `kf5_lib_dir`: prints the first library folder holding `libKF5KIOCore.so.5`, or nothing;
+  - `kf5_lib_dir`: prints the first library folder holding `libKF5KIOWidgets.so.5`, or nothing;
   - `install_dolphin_plugin_kf5 SRC`: places or takes back the KF5 copy and prints the KF5 lines;
   - `sync_login_script LOGIN`: user mode only. It writes the script while either user copy exists, and otherwise takes
     ours back by its marker. It prints the "log out" line only when the script is new, and warns if the write fails.
@@ -170,7 +170,7 @@ from `main` (069e7e0). The last commit says `Fixes #617`.
     the `qt5/plugins/kf5/overlayicon`, `kf5`, `plugins` and `qt5` folders it empties, and the script as now.
 
 - [ ] **Step 1: Write failing tests** in a new describe `install.sh and the Plasma 5 plugin (#617)`. Reuse `build()`,
-  extended with an option for a fake KF5 host: `usr/lib/x86_64-linux-gnu/libKF5KIOCore.so.5` and the folder
+  extended with an option for a fake KF5 host: `usr/lib/x86_64-linux-gnu/libKF5KIOWidgets.so.5` and the folder
   `usr/lib/x86_64-linux-gnu/qt5/plugins`, plus the tarball's KF5 plugin.
   - `installs the KF5 copy and the login script`: the copy's bytes match. The output has
     `    Dolphin's status icons (Plasma 5): <home>/.local/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so\n` and
@@ -209,14 +209,14 @@ from `main` (069e7e0). The last commit says `Fixes #617`.
   - `qp5`: the KF5 user path; `ap5`: the AppImage's KF5 copy;
   - `packaged_plugin5`: the three package folders, as for KF6;
   - `qt5_too_old`: `libQt5Core.so.5` in the same four folders as `qt6_too_old`.
-  - Each version is handled only when its KIO library is found (`has_lib 'libKF5KIOCore.so.5'` and
+  - Each version is handled only when its KIO library is found (`has_lib 'libKF5KIOWidgets.so.5'` and
     `has_lib 'libKF6KIOCore.so.6'`). A package's copy or a too-old Qt takes that version's copy back; otherwise
     `own_put` places it.
   - The script is put while either copy is ours and in place, and taken back (with its record line) when neither is.
     That's only checked when at least one KIO library is found.
   - A system install takes back both copies and the script.
 
-- [ ] **Step 1: Write failing tests** (`withKf5(env)` puts `usr/lib/x86_64-linux-gnu/libKF5KIOCore.so.5`; the fake
+- [ ] **Step 1: Write failing tests** (`withKf5(env)` puts `usr/lib/x86_64-linux-gnu/libKF5KIOWidgets.so.5`; the fake
   AppDir stages the KF5 copy; `pluginPath5(env)`):
   - `(p1) KF5 alone: the KF5 copy and the script, with one notification in a Plasma 5 session`: the copy's bytes and
     mode `0o644`, both in the record, and `notified(env)` equal to `[NOTIFY]` with `KDE_SESSION_VERSION: '5'`.
@@ -251,7 +251,7 @@ from `main` (069e7e0). The last commit says `Fixes #617`.
 - [ ] **Step 1: Write failing text tests** in `tests/releasing.test.ts`, describe `the release check covers Plasma 5 (#617)`:
   - the tarball step also requires `$TAR_DIR/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so`;
   - step 1's glibc check includes the KF5 plugin;
-  - a `debian:12` step installs the `.deb` with `python3-pyqt5 libkf5kiocore5`, requires the one file
+  - a `debian:12` step installs the `.deb` with `python3-pyqt5 libkf5kiowidgets5`, requires the one file
     `/usr/lib/x86_64-linux-gnu/qt5/plugins/kf5/overlayicon/protondrive_overlay.so`, and runs
     `python3 /check-dolphin-plugin.py --qt5 || true`;
   - the Fedora step's plugin file list is exactly the KF6 and `/usr/lib64/qt5/...` paths;

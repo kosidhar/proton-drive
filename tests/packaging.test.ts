@@ -588,6 +588,78 @@ describe("Dolphin's status icons plugin in the packages (#593)", () => {
     });
 });
 
+describe('the Plasma 5 plugin build (#617)', () => {
+    const root = path.join(import.meta.dir, '..');
+    const read = (rel: string): string => readFileSync(path.join(root, rel), 'utf8');
+    const BUILD = path.join(root, 'packaging/linux/build-dolphin-plugin.sh');
+
+    test('the KF5 build image is Ubuntu 22.04, pinned, with Qt 5 and KF5 KIO', () => {
+        const df = read('packaging/linux/build-env/dolphin-plugin-kf5.Dockerfile');
+        expect(df).toMatch(/^FROM ubuntu:22\.04@sha256:[0-9a-f]{64}$/m);
+        for (const pkg of ['qtbase5-dev', 'libkf5kio-dev', 'libkf5coreaddons-dev', 'extra-cmake-modules', 'cmake', 'g++']) {
+            expect(df).toContain(pkg);
+        }
+    });
+
+    test('build-dolphin-plugin.sh also builds and tests the KF5 plugin, and copies it out after its tests', () => {
+        const sh = read('packaging/linux/build-dolphin-plugin.sh');
+        for (const part of [
+            'dolphin-plugin-kf5.Dockerfile',
+            'protondrive-dolphin-plugin-kf5',
+            '-DQT_MAJOR_VERSION=5',
+            '/out/protondrive_overlay_kf5.so',
+            'rm -f "$OUT/protondrive_overlay_kf5.so"',
+        ]) {
+            expect(sh).toContain(part);
+        }
+        const kf5 = sh.slice(sh.indexOf('-DQT_MAJOR_VERSION=5'));
+        expect(kf5.indexOf('ctest --test-dir')).toBeGreaterThan(-1);
+        expect(kf5.indexOf('ctest --test-dir')).toBeLessThan(kf5.indexOf('/out/protondrive_overlay_kf5.so'));
+    });
+
+    test('build-dolphin-plugin.sh --native leaves no KF5 plugin from an earlier build', () => {
+        const tmp = mkdtempSync(path.join(os.tmpdir(), 'pd-plugin-native-kf5-'));
+        try {
+            const bin = path.join(tmp, 'bin');
+            mkdirSync(bin);
+            put(path.join(bin, 'cmake'), '#!/bin/sh\nexit 1\n', 0o755);
+            for (const tool of ['dirname', 'mkdir', 'rm']) {
+                symlinkSync(Bun.which(tool)!, path.join(bin, tool));
+            }
+            const fake = path.join(tmp, 'repo');
+            put(path.join(fake, 'packaging/linux/build-dolphin-plugin.sh'), readFileSync(BUILD, 'utf8'), 0o755);
+            put(path.join(fake, 'linux/dolphin/overlay/CMakeLists.txt'), '');
+            put(path.join(fake, 'release/protondrive_overlay_kf5.so'));
+            const p = Bun.spawnSync(
+                ['/bin/bash', path.join(fake, 'packaging/linux/build-dolphin-plugin.sh'), '--native'],
+                { env: { PATH: bin, HOME: tmp }, stdout: 'pipe', stderr: 'pipe' },
+            );
+            expect(p.exitCode).toBe(0);
+            expect(existsSync(path.join(fake, 'release/protondrive_overlay_kf5.so'))).toBe(false);
+        } finally {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+
+    test('check.sh builds and tests both plugins', () => {
+        const sh = read('linux/dolphin/overlay/check.sh');
+        expect(sh).toContain('dolphin-plugin.Dockerfile');
+        expect(sh).toContain('dolphin-plugin-kf5.Dockerfile');
+        expect(sh).toContain('-DQT_MAJOR_VERSION=5');
+        expect(sh.match(/ctest --test-dir/g)?.length).toBe(2);
+    });
+
+    test('CMakeLists.txt configures with Ubuntu 22.04\'s CMake and takes QT_MAJOR_VERSION', () => {
+        const cm = read('linux/dolphin/overlay/CMakeLists.txt');
+        expect(cm).toContain('cmake_minimum_required(VERSION 3.22)');
+        expect(cm).toContain('QT_MAJOR_VERSION');
+        expect(cm).toContain('find_package(Qt5 5.15');
+        expect(cm).toContain('find_package(KF5KIO 5.92');
+        expect(cm).toContain('find_package(Qt6 6.8');
+        expect(cm).toContain('find_package(KF6KIO 6.13');
+    });
+});
+
 describe("install.sh and Dolphin's status icons plugin (#593)", () => {
     const sh = readFileSync(path.join(import.meta.dir, '..', 'packaging', 'linux', 'install.sh'), 'utf8');
 

@@ -1,4 +1,5 @@
 // The overlay model against a fake daemon: the root, the folder states cache, live updates and the limits.
+#include "failonwarning.h"
 #include "daemonclient.h"
 #include "fakedaemon.h"
 #include "overlaymodel.h"
@@ -103,7 +104,8 @@ class TestOverlayModel : public QObject {
     Q_OBJECT
 
 private Q_SLOTS:
-    void init() { QTest::failOnWarning(QRegularExpression(QStringLiteral(".*"))); }
+    void init() { failOnAnyWarning(); }
+    void cleanup() { checkNoWarnings(); }
 
     // --- the root ---
     void beforeTheRootIsKnownNothingShowsAndTheRootIsAskedOnce() {

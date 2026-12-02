@@ -48,7 +48,10 @@ a user copy that hides a package's newer plugin, and anything that changes what 
 - It's built and tested in a pinned `ubuntu:22.04` container (Qt 5.15.3, KF 5.92, glibc 2.35, the release's limit),
   offline, like the KF6 build in `debian:13`. `build-dolphin-plugin.sh` builds both and leaves
   `release/protondrive_overlay.so` (KF6) and `release/protondrive_overlay_kf5.so`. `--native` stays KF6 only.
-- Its measured needs (glibc, libstdc++, Qt) go in this document when the build exists.
+- Measured on the build: glibc 2.33, `GLIBCXX_3.4.29` and `Qt_5.15`. It links `libKF5KIOWidgets.so.5`: in KF5,
+  `KOverlayIconPlugin` is in KIOWidgets, not KIOCore as in KF6.
+- Qt 5 has no `QTest::failOnWarning`, so the tests use a helper (`tests/failonwarning.h`). On Qt 5 it collects
+  warnings and fails the test in `cleanup()`. A test that expects a warning calls `ignoreWarning()`.
 - CI: `check.sh` builds and tests both, in the existing required job, so the required checks don't change.
 
 ### Where Dolphin looks
@@ -77,8 +80,9 @@ The KF5 plugin follows the KF6 plugin's rules, with Qt 5's folders:
 - A Qt older than 5.15 is skipped. Qt 5 tags its symbols by minor version too: Ubuntu 22.04's 5.15.3 has `Qt_5.0` …
   `Qt_5.15`. The check looks for `Qt_5.15` (or the measured need) in `libQt5Core.so.5`.
 - The AppImage uses the same record, `own_put` and `take_back`.
-- It's installed only where KF5's KIO is (`libKF5KIOCore.so.5`), since Qt 5 alone is on many GNOME systems. The library
-  folder holding it also gives Qt 5's plugin folder (`<libdir>/qt5/plugins`) and `libQt5Core.so.5`. Without KF5's KIO,
+- It's installed only where KF5's KIOWidgets is (`libKF5KIOWidgets.so.5`, which the plugin links), since Qt 5 alone
+  is on many GNOME systems. The library
+  folder holding it also gives Qt 5's plugin folder (`<libdir>/qt5/plugins`) and `libQt5Core.so.5`. Without it,
   `install.sh` says nothing about Plasma 5.
 
 ### The login script
