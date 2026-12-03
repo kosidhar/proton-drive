@@ -70,6 +70,8 @@ pub(crate) struct Diagnostics {
     pub logged_in: bool,
     pub session_storage: Option<String>,
     pub last_error: Option<String>,
+    /// Whether the daemon answered its last status request: if not, the rest is what it said last
+    pub daemon_online: bool,
 }
 
 /// One `key: value` line each. The last error, which may name a file or folder, only when the user ticked it, and then
@@ -79,26 +81,47 @@ pub(crate) fn diagnostics_text(d: &Diagnostics, home: &str, include_error: bool)
     let yes_no = |value: bool| if value { "yes" } else { "no" };
     let mut lines = vec![
         format!("app: {}", d.app),
-        format!("background service: {}", d.daemon.as_deref().unwrap_or("unknown (older than the app)")),
+        match (d.daemon_online, d.daemon.as_deref()) {
+            (false, _) => "background service: not reachable".to_string(),
+            (true, Some(daemon)) => format!("background service: {daemon}"),
+            (true, None) => "background service: unknown (older than the app)".to_string(),
+        },
         format!("drive helper: {}", known(&d.helper)),
         format!("system: {}", known(&d.os)),
         format!("desktop: {}", known(&d.desktop)),
         format!("install: {}", d.install),
         format!("layout: {}", known(&d.layout)),
         format!("drive mounted: {}", d.mounted.map_or("unknown", yes_no)),
-        format!("state: {}", d.state),
+        format!("state: {}{}", d.state, if d.daemon_online { "" } else { " (last known)" }),
         format!("synced: {} files, {} folders", d.files, d.folders),
         format!("last sync: {}", d.last_sync_at.map_or_else(|| "never".into(), utc_minute)),
         format!("signed in: {}", yes_no(d.logged_in)),
         format!("session: {}", known(&d.session_storage)),
     ];
     if let Some(error) = d.last_error.as_deref().filter(|_| include_error) {
-        // The home folder whole (`/home/u/`, not the start of `/home/user`)
-        let home = home.trim_end_matches('/');
-        let error = if home.is_empty() { error.to_string() } else { error.replace(&format!("{home}/"), "~/") };
-        lines.push(format!("last error: {error}"));
+        lines.push(format!("last error: {}", tilde_home(error, home)));
     }
     lines.join("\n") + "\n"
+}
+
+/// The home folder as `~` wherever it is whole: followed by `/`, the end, or anything that can't go on a folder's
+/// name (`/home/u'`), but not the start of another one (`/home/user`)
+fn tilde_home(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        let whole = !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Epoch milliseconds as `YYYY-MM-DD HH:MM UTC`
@@ -130,6 +153,7 @@ pub(crate) fn diagnostics(app: &ProtonDriveNativeApp) -> Diagnostics {
         logged_in: status.logged_in,
         session_storage: status.session_storage.clone(),
         last_error: status.last_error.clone(),
+        daemon_online: app.daemon_online,
     }
 }
 
@@ -283,6 +307,32 @@ mod tests {
             logged_in: true,
             session_storage: Some("file".into()),
             last_error: Some("Can't upload /home/u/ProtonDrive/secret.pdf".into()),
+            daemon_online: true,
+        }
+    }
+
+    #[test]
+    fn diagnostics_say_when_the_service_isnt_reachable() {
+        let mut d = sample();
+        d.daemon_online = false;
+        let text = diagnostics_text(&d, "/home/u", false);
+        assert!(text.contains("background service: not reachable"), "{text}");
+        assert!(text.contains("state: error (last known)"), "{text}");
+        assert!(!text.contains("background service: 0.1.5"), "{text}");
+    }
+
+    #[test]
+    fn a_ticked_last_error_hides_the_home_folder_itself_too() {
+        let mut d = sample();
+        for (error, shown) in [
+            ("Can't read '/home/u'", "Can't read '~'"),
+            ("Nothing in /home/u", "Nothing in ~"),
+            ("Moved /home/u, /home/u/a", "Moved ~, ~/a"),
+            ("Can't read /home/user/a", "Can't read /home/user/a"),
+        ] {
+            d.last_error = Some(error.into());
+            let text = diagnostics_text(&d, "/home/u", true);
+            assert!(text.contains(&format!("last error: {shown}\n")), "{error}: {text}");
         }
     }
 
