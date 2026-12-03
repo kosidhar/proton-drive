@@ -21,6 +21,7 @@ import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
+import { APP_PACKAGE_VERSION } from '../version';
 import type { Logger } from '@protontech/drive-sdk';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
@@ -33,6 +34,7 @@ import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
 import { findHelper, fuseAvailable, mergeStrayInto, VfsSupervisor } from './vfsSupervisor';
+import { helperVersion } from './versionInfo';
 
 // How long the shutdown waits for a look at a file just written that is uploading it (see waitForRunningLooks)
 const SHUTDOWN_LOOK_WAIT_MS = 5000;
@@ -120,6 +122,8 @@ export async function startSyncDaemon(options: {
     const appDir = runtime.config.appDir;
     const backingDir = backingDirFor(appDir);
     const helperPath = findHelper();
+    // Asked once, as the helper is found once: the About & help card compares it with the app's version (#96)
+    const helperVer = helperVersion(helperPath);
     const drive = new DriveController({
         stateDb,
         engine,
@@ -426,6 +430,10 @@ export async function startSyncDaemon(options: {
                         appVersion: runtime.config.appVersion,
                         sdkVersion: runtime.config.sdkVersion,
                         disclosure: THIRD_PARTY_DISCLOSURE,
+                        // This build's version, the helper's, and where the logs are, for About & help (#96)
+                        version: APP_PACKAGE_VERSION,
+                        helperVersion: helperVer,
+                        logDir: runtime.config.logDir,
                         systemd,
                     });
                 }
