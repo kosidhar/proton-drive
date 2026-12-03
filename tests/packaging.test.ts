@@ -821,3 +821,12 @@ describe("install.sh and Dolphin's status icons plugin (#593)", () => {
         });
     });
 });
+
+describe('the Arch package keeps the compiled CLI (#627)', () => {
+    test('turns off makepkg strip, which leaves only the Bun runtime', () => {
+        // The CLI is a Bun standalone binary: its script lives in the ELF file, and `strip --strip-all` takes it out,
+        // leaving a plain Bun runtime that replies `error: Script not found "version"`. makepkg strips by default.
+        const pkgbuild = readFileSync(PKGBUILD, 'utf8');
+        expect(pkgbuild).toMatch(/^options=\('!strip'\)$/m);
+    });
+});

@@ -6,6 +6,9 @@ pkgdesc="Native Linux desktop client and two-way folder sync daemon for Proton D
 arch=('x86_64')
 url="https://github.com/kosidhar/proton-drive-linux"
 license=('MIT' 'GPL-3.0-only')
+# makepkg's strip removes the script inside Bun's standalone CLI, leaving only the Bun runtime, which can't start the
+# daemon (#627)
+options=('!strip')
 depends=('glibc' 'gcc-libs' 'libxkbcommon' 'vulkan-icd-loader' 'hicolor-icon-theme' 'fuse3')
 optdepends=(
   'glib2: gio, used to move files to the desktop Trash'
