@@ -1,3 +1,4 @@
+mod about;
 mod activity;
 mod chrome;
 mod home;
@@ -394,6 +395,15 @@ struct DaemonStatus {
     /// With "file": the file's path
     #[serde(default)]
     session_path: Option<String>,
+    /// The daemon's version, for About & help (#96); older daemons send none
+    #[serde(default)]
+    version: Option<String>,
+    /// The drive helper's, as the daemon found it; null without a helper, or one too old to say
+    #[serde(default)]
+    helper_version: Option<String>,
+    /// The daemon's log folder
+    #[serde(default)]
+    log_dir: Option<String>,
 }
 
 /// `diskFull` in /api/status: when the drive last refused a write or open for the disk's sake, epoch milliseconds.
