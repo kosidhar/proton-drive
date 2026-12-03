@@ -6,6 +6,8 @@ pre-release.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-02
+
 ### Security
 
 - Conflict records left with an unsafe path from earlier versions are now cleaned up on start and each sync pass, and **Show in Files** on a conflict refuses any path outside the sync folder (#543).
@@ -99,7 +101,8 @@ The first public pre-release.
 - An app and a tray menu with status, storage, activity and settings, and Proton Drive's trash on the web.
 - Packages: `.deb`, `.rpm`, AppImage and a tarball.
 
-[Unreleased]: https://github.com/kosidhar/proton-drive-linux/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/kosidhar/proton-drive-linux/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.4
 [0.1.3]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.3
 [0.1.2]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.2
 [0.1.1]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.1
