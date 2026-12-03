@@ -109,6 +109,11 @@ fn run() -> i32 {
     if given.next().is_some_and(|first| first == unlinker::SUBCOMMAND) {
         return unlinker::serve(given.next().as_deref());
     }
+    // Which helper the daemon runs, for the app's About & help card (#96)
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("protondrive-vfs {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(msg) => {

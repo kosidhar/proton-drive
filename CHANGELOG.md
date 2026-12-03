@@ -6,6 +6,10 @@ pre-release.
 
 ## [Unreleased]
 
+### Added
+
+- Settings has an **About & help** card: the app's, the background service's and the drive helper's versions, with a warning when they differ (a sign of two installs mixed), **Open logs folder**, **Copy diagnostics** for a bug report (no file names or email; the last error only if you tick it) and **Report a problem**. Clicking the version in the sidebar opens it (#96).
+
 ## [0.1.4] - 2026-12-02
 
 ### Security

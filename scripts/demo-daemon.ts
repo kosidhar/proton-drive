@@ -8,6 +8,8 @@
 // It listens on 127.0.0.1 only and refuses 49152, the port the real daemon uses. It never opens the control socket,
 // and never contacts Proton.
 
+import { APP_PACKAGE_VERSION } from '../src/version';
+
 const REAL_DAEMON_PORT = 49152;
 // The app shows sizes in 1024s, so 38 GiB reads as "38 GB"
 const GB = 1024 ** 3;
@@ -64,6 +66,9 @@ export function demoStatus(now: number, state: DemoState = 'idle') {
         virtualDriveWanted: true,
         lastSyncAt: now - 2 * MIN,
         diskFull: null,
+        version: APP_PACKAGE_VERSION,
+        helperVersion: APP_PACKAGE_VERSION,
+        logDir: '/home/user/.local/state/logs',
     };
 }
 
