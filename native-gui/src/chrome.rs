@@ -112,7 +112,11 @@ impl ProtonDriveNativeApp {
                                 self.render_open_in_files(ui);
                                 ui.add_space(14.0);
                                 self.render_sections(ui);
-                                self.render_storage_meter(ui);
+                                // The version opens About & help in Settings (#96)
+                                if self.render_storage_meter(ui) {
+                                    self.open_tab(NavTab::Settings);
+                                    self.scroll_to_about = true;
+                                }
                             });
                     });
             });
@@ -168,8 +172,8 @@ impl ProtonDriveNativeApp {
     /// At the foot of the sidebar: the storage meter, a thin bar over "used / total", with the version on the right.
     /// Without the account's usage (signed out, connecting, an older daemon), the version alone. When the window is
     /// too short for the sections and the meter together (high zoom), the meter flows under the sections and the
-    /// sidebar scrolls to it rather than painting over the last section (#314).
-    fn render_storage_meter(&self, ui: &mut egui::Ui) {
+    /// sidebar scrolls to it rather than painting over the last section (#314). Whether the version was clicked.
+    fn render_storage_meter(&self, ui: &mut egui::Ui) -> bool {
         const MIN_METER_GAP: f32 = 12.0;
         let account = self.status.account.as_ref();
         let storage = home::storage(account);
@@ -188,22 +192,27 @@ impl ProtonDriveNativeApp {
         let render_row = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 let meter = meter_text.as_deref().map(|text| ui.label(weak(text)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(weak(env!("CARGO_PKG_VERSION"))));
-                meter
+                let version = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::Label::new(weak(env!("CARGO_PKG_VERSION"))).sense(Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                });
+                (meter, version.inner.clicked())
             })
             .inner
         };
 
         if ui.available_height() >= meter_h + MIN_METER_GAP {
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                let meter = render_row(ui);
+                let (meter, clicked) = render_row(ui);
                 if let (Some(storage), Some(meter)) = (bar_storage, meter) {
                     ui.add_space(6.0);
                     let bar = home::usage_bar(ui, storage.fraction, STORAGE_FILL(), STORAGE_TRACK());
                     // How much of it is Drive's
                     meter.union(bar).on_hover_text(storage.tooltip);
                 }
-            });
+                clicked
+            })
+            .inner
         } else {
             ui.add_space(MIN_METER_GAP);
             let bar = bar_storage.as_ref().map(|storage| {
@@ -211,11 +220,12 @@ impl ProtonDriveNativeApp {
                 ui.add_space(6.0);
                 bar
             });
-            let meter = render_row(ui);
+            let (meter, clicked) = render_row(ui);
             if let (Some(storage), Some(bar), Some(meter)) = (bar_storage, bar, meter) {
                 // How much of it is Drive's
                 meter.union(bar).on_hover_text(storage.tooltip);
             }
+            clicked
         }
     }
 }

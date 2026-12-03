@@ -68,7 +68,7 @@ export function demoStatus(now: number, state: DemoState = 'idle') {
         diskFull: null,
         version: APP_PACKAGE_VERSION,
         helperVersion: APP_PACKAGE_VERSION,
-        logDir: '/home/user/.local/state/proton-drive-ubuntu',
+        logDir: '/home/user/.local/state/logs',
     };
 }
 

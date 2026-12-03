@@ -1644,6 +1644,11 @@ struct ProtonDriveNativeApp {
 
     daemon_online: bool,
     initial_connecting: bool,
+    /// About & help (#96): whether Copy diagnostics includes the last error (never saved); a click on the sidebar's
+    /// version, which scrolls Settings to the card once; and when the diagnostics were last copied, to say so
+    include_last_error: bool,
+    scroll_to_about: bool,
+    diagnostics_copied_at: Option<Instant>,
     status: DaemonStatus,
     activities: Vec<ActivityRecord>,
     /// The sign-in page's URL once a sign-in started ('' while the browser is still opening it)
@@ -1842,6 +1847,9 @@ impl ProtonDriveNativeApp {
             rx: evt_rx,
             logo_texture,
             daemon_online: initial_status.logged_in,
+            include_last_error: false,
+            scroll_to_about: false,
+            diagnostics_copied_at: None,
             initial_connecting: true,
             status: initial_status,
             activities: initial_activities,
@@ -3300,8 +3308,11 @@ impl ProtonDriveNativeApp {
                     ui.add_space(14.0);
                     self.render_appearance_card(ui);
                     ui.add_space(14.0);
-                    // Last: the sync settings, each applied as it is changed
+                    // The sync settings, each applied as it is changed
                     self.render_sync_settings_card(ui);
+                    ui.add_space(14.0);
+                    // Last: the versions, the logs and the notice (#96)
+                    self.render_about_card(ui);
                 });
             });
     }
@@ -6118,6 +6129,9 @@ mod tests {
                 rx,
                 logo_texture: None,
                 daemon_online: true,
+                include_last_error: false,
+                scroll_to_about: false,
+                diagnostics_copied_at: None,
                 initial_connecting: false,
                 status,
                 activities: Vec::new(),
@@ -16720,5 +16734,119 @@ mod tests {
         assert!(painted_bold(&h, "Home", SIDEBAR_EDGE), "the open section's name, in the sidebar");
         assert!(painted_bold(&h, "Your drive", f32::MAX), "a card's title");
         assert!(!painted_bold(&h, "Shared", SIDEBAR_EDGE), "a section that isn't open stays regular");
+    }
+
+    // About & help, the last card in Settings (#96)
+    fn about(version: Option<&str>, helper: Option<&str>, log_dir: Option<&str>) -> Harness {
+        let mut h = Harness::settings(Some(vfs("virtual", true, None)), Some(true));
+        h.app.status.version = version.map(Into::into);
+        h.app.status.helper_version = helper.map(Into::into);
+        h.app.status.log_dir = log_dir.map(Into::into);
+        h.app.scroll_to_about = true;
+        h.frames(4);
+        h
+    }
+
+    fn about_launched() -> Vec<String> {
+        home::LAUNCHED.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    const APP: &str = env!("CARGO_PKG_VERSION");
+
+    #[test]
+    fn the_about_card_shows_the_versions_and_no_warning_when_they_match() {
+        let h = about(Some(APP), Some(APP), Some("/home/u/.local/state/logs"));
+        assert!(h.text_at("About & help").is_some(), "the card");
+        assert!(h.texts(|t| t.galley.text().contains(&format!("Version {APP}"))).len() == 1, "the one version");
+        assert!(h.texts(|t| t.galley.text().contains("but the app is")).is_empty(), "no warning");
+    }
+
+    #[test]
+    fn the_about_card_warns_when_the_daemon_is_another_version_or_sends_none() {
+        let h = about(Some("0.0.9"), Some(APP), None);
+        assert!(!h.texts(|t| t.galley.text().contains("background service is 0.0.9")).is_empty(), "names the daemon's");
+        let h = about(None, None, None);
+        assert!(!h.texts(|t| t.galley.text().contains(&format!("an older version than the app ({APP})"))).is_empty(), "an older daemon");
+        assert!(!h.texts(|t| t.galley.text().contains("Drive helper unknown")).is_empty(), "an older daemon doesn't say");
+    }
+
+    #[test]
+    fn the_about_card_says_nothing_of_versions_while_the_daemon_is_offline() {
+        let mut h = about(Some("0.0.9"), None, None);
+        h.app.daemon_online = false;
+        h.frames(3);
+        assert!(h.texts(|t| t.galley.text().contains("but the app is")).is_empty());
+    }
+
+    #[test]
+    fn open_logs_folder_opens_the_daemons_log_folder_and_waits_for_one() {
+        let _ = about_launched();
+        let mut h = about(Some(APP), Some(APP), Some("/home/u/.local/state/logs"));
+        h.click(h.widget_at("Open logs folder").expect("the button"));
+        assert_eq!(about_launched(), ["/home/u/.local/state/logs"]);
+        let mut h = about(None, None, None);
+        h.click(h.widget_at("Open logs folder").expect("the button"));
+        assert!(about_launched().is_empty(), "an older daemon doesn't say where its logs are");
+    }
+
+    #[test]
+    fn report_a_problem_and_the_license_open_their_pages() {
+        let _ = about_launched();
+        let mut h = about(Some(APP), Some(APP), None);
+        h.click(h.widget_at("Report a problem").expect("the button"));
+        assert_eq!(about_launched(), ["https://github.com/kosidhar/proton-drive-linux/issues/new"]);
+        h.click(h.text_at("MIT License").expect("the link"));
+        assert_eq!(about_launched(), ["https://github.com/kosidhar/proton-drive-linux/blob/main/LICENSE"]);
+        assert!(h.text_at("Not made by or affiliated with Proton AG. Proton Drive is a trademark of Proton AG.").is_some());
+    }
+
+    #[test]
+    fn copy_diagnostics_copies_the_text_without_the_error_until_ticked() {
+        let mut h = about(Some(APP), Some(APP), None);
+        h.app.status.last_error = Some("Can't upload a.txt".into());
+        h.frames(2);
+        // What the click's release frame copied (h.click draws more frames after it)
+        let copy = |h: &mut Harness| {
+            let pos = h.widget_at("Copy diagnostics").expect("the button");
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame(vec![egui::Event::PointerMoved(pos)]);
+            h.frame(vec![button(true)]);
+            h.frame(vec![button(false)]);
+            h.last.as_ref().unwrap().platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let text = copy(&mut h).expect("copied");
+        assert!(text.contains(&format!("app: {APP}")) && !text.contains("a.txt"), "{text}");
+        h.frames(2);
+        assert!(h.text_at("Copied").is_some(), "says so");
+        h.click(h.widget_at("Include the last error (it may name a file or folder)").expect("the box"));
+        assert!(copy(&mut h).expect("copied").contains("last error: Can't upload a.txt"));
+    }
+
+    #[test]
+    fn clicking_the_sidebar_version_opens_settings_at_the_about_card() {
+        let mut h = Harness::new();
+        h.app.status.version = Some(APP.into());
+        h.frames(2);
+        assert_eq!(h.app.tab, NavTab::Home);
+        h.click(h.text_at(APP).expect("the version in the sidebar"));
+        h.frames(4);
+        assert_eq!(h.app.tab, NavTab::Settings);
+        let card = h.text_rect("About & help").expect("the card's title");
+        assert!(card.min.y >= 0.0 && card.max.y <= h.screen.y, "in the window: {card:?}");
+    }
+
+    #[test]
+    fn the_about_card_fits_a_narrow_window() {
+        let mut h = about(Some("0.0.9"), Some("0.0.8"), None);
+        h.resize_zoomed(Vec2::new(840.0, 540.0), 1.0);
+        h.app.scroll_to_about = true;
+        h.frames(4);
+        for start in ["The background service is", "Not made by"] {
+            let rect = h.text_rect_starting(start).expect(start);
+            assert!(rect.max.x <= h.screen.x, "{start} ends at {} in {}", rect.max.x, h.screen.x);
+        }
     }
 }

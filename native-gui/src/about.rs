@@ -2,18 +2,26 @@
 //! they differ; the logs folder; diagnostics to copy into a bug report; and the notice that this isn't Proton's app.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use crate::ProtonDriveNativeApp;
+use eframe::egui::{self, Align, RichText};
+
+use crate::home::{open_externally, open_in_browser, screenshot};
+use crate::settings::card_heading;
+use crate::{
+    action_button, card_frame, ButtonKind, ProtonDriveNativeApp, TEXT_MUTED, TEXT_PRIMARY, UNOFFICIAL_SOURCE_LEAD,
+    UNOFFICIAL_SOURCE_LINK, UNOFFICIAL_SOURCE_URL, WARNING_TEXT,
+};
 
 const RESTART_HINT: &str =
     "Quit Proton Drive from the tray and open it again. If that doesn't help, two installs may be mixed, such as an AppImage and a package.";
 
 /// What the card says when the daemon or the helper isn't the app's version. A daemon that sends no version is older
-/// than the card (0.1.5); a helper that gave none (not found, or too old to say) isn't warned about.
+/// than the app (it came before this card); a helper that gave none (not found, or too old to say) isn't warned about.
 pub(crate) fn version_warning(app: &str, daemon: Option<&str>, helper: Option<&str>) -> Option<String> {
     let mut lines = Vec::new();
     match daemon {
-        None => lines.push(format!("The background service is older than 0.1.5 but the app is {app}.")),
+        None => lines.push(format!("The background service is an older version than the app ({app}).")),
         Some(daemon) if daemon != app => lines.push(format!("The background service is {daemon} but the app is {app}.")),
         Some(_) => {}
     }
@@ -71,7 +79,7 @@ pub(crate) fn diagnostics_text(d: &Diagnostics, home: &str, include_error: bool)
     let yes_no = |value: bool| if value { "yes" } else { "no" };
     let mut lines = vec![
         format!("app: {}", d.app),
-        format!("background service: {}", d.daemon.as_deref().unwrap_or("unknown (older than 0.1.5)")),
+        format!("background service: {}", d.daemon.as_deref().unwrap_or("unknown (older than the app)")),
         format!("drive helper: {}", known(&d.helper)),
         format!("system: {}", known(&d.os)),
         format!("desktop: {}", known(&d.desktop)),
@@ -85,7 +93,7 @@ pub(crate) fn diagnostics_text(d: &Diagnostics, home: &str, include_error: bool)
         format!("session: {}", known(&d.session_storage)),
     ];
     if let Some(error) = d.last_error.as_deref().filter(|_| include_error) {
-        // The home folder whole (`/home/u/`, not the start of `/home/user2`)
+        // The home folder whole (`/home/u/`, not the start of `/home/user`)
         let home = home.trim_end_matches('/');
         let error = if home.is_empty() { error.to_string() } else { error.replace(&format!("{home}/"), "~/") };
         lines.push(format!("last error: {error}"));
@@ -125,6 +133,92 @@ pub(crate) fn diagnostics(app: &ProtonDriveNativeApp) -> Diagnostics {
     }
 }
 
+const NOTICE: &str = "Not made by or affiliated with Proton AG. Proton Drive is a trademark of Proton AG.";
+const LICENSE_URL: &str = "https://github.com/kosidhar/proton-drive-linux/blob/main/LICENSE";
+const REPORT_URL: &str = "https://github.com/kosidhar/proton-drive-linux/issues/new";
+const INCLUDE_ERROR: &str = "Include the last error (it may name a file or folder)";
+/// How long "Copied" shows after Copy diagnostics
+const COPIED_FOR: Duration = Duration::from_secs(2);
+
+impl ProtonDriveNativeApp {
+    /// The last card in Settings: versions (and a warning when they differ), the logs, diagnostics, the issue tracker,
+    /// and the notice that this isn't Proton's app. A click on the sidebar's version scrolls here once.
+    pub(crate) fn render_about_card(&mut self, ui: &mut egui::Ui) {
+        let card = card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            card_heading(ui, "About & help", None, None);
+            ui.add_space(10.0);
+            let app = env!("CARGO_PKG_VERSION");
+            let (daemon, helper) = (self.status.version.as_deref(), self.status.helper_version.as_deref());
+            // Offline, the status is the last one seen or none: nothing to compare
+            match self.daemon_online.then(|| version_warning(app, daemon, helper)).flatten() {
+                None => {
+                    ui.label(RichText::new(format!("Version {app}")).color(TEXT_PRIMARY()));
+                }
+                Some(warning) => {
+                    let versions = format!(
+                        "App {app} · Background service {} · Drive helper {}",
+                        daemon.unwrap_or("older"),
+                        // An older daemon says nothing of the helper; a newer one says null when it found none
+                        helper.unwrap_or(if daemon.is_some() { "not found" } else { "unknown" })
+                    );
+                    ui.label(RichText::new(versions).color(TEXT_PRIMARY()));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(warning).color(WARNING_TEXT()));
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let log_dir = self.status.log_dir.clone();
+                let open_logs = ui.add_enabled_ui(log_dir.is_some(), |ui| {
+                    action_button(ui, ButtonKind::Secondary, None, "Open logs folder", 32.0)
+                });
+                if let (true, Some(dir)) = (open_logs.inner.clicked(), log_dir.as_deref()) {
+                    open_externally(std::ffi::OsStr::new(dir), screenshot());
+                }
+                if action_button(ui, ButtonKind::Secondary, None, "Copy diagnostics", 32.0).clicked() {
+                    let home = std::env::var("HOME").unwrap_or_default();
+                    ui.ctx().copy_text(diagnostics_text(&diagnostics(self), &home, self.include_last_error));
+                    self.diagnostics_copied_at = Some(Instant::now());
+                }
+                if action_button(ui, ButtonKind::Secondary, None, "Report a problem", 32.0).clicked() {
+                    open_in_browser(REPORT_URL);
+                }
+                if let Some(at) = self.diagnostics_copied_at {
+                    let left = COPIED_FOR.saturating_sub(at.elapsed());
+                    if left.is_zero() {
+                        self.diagnostics_copied_at = None;
+                    } else {
+                        ui.label(RichText::new("Copied").color(TEXT_MUTED()));
+                        ui.ctx().request_repaint_after(left);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.include_last_error, INCLUDE_ERROR);
+            ui.add_space(10.0);
+            ui.label(RichText::new(NOTICE).size(12.5).color(TEXT_MUTED()));
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(egui::Link::new(RichText::new("MIT License").size(12.5))).clicked() {
+                    open_in_browser(LICENSE_URL);
+                }
+                ui.label(RichText::new(format!("· {UNOFFICIAL_SOURCE_LEAD}")).size(12.5).color(TEXT_MUTED()));
+                if ui.add(egui::Link::new(RichText::new(UNOFFICIAL_SOURCE_LINK).size(12.5))).clicked() {
+                    open_in_browser(UNOFFICIAL_SOURCE_URL);
+                }
+            });
+        });
+        // Asked again each frame until the card's top shows: egui may discard a frame, and its scroll with it
+        if self.scroll_to_about {
+            if ui.clip_rect().contains(card.response.rect.left_top()) {
+                self.scroll_to_about = false;
+            } else {
+                ui.scroll_to_rect_animation(card.response.rect, Some(Align::TOP), egui::style::ScrollAnimation::none());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,9 +237,9 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_that_sends_no_version_is_older_than_the_card() {
+    fn a_daemon_that_sends_no_version_is_older_than_the_app() {
         let warning = version_warning("0.1.5", None, None).expect("a warning");
-        assert!(warning.contains("older than 0.1.5"), "{warning}");
+        assert!(warning.contains("an older version than the app (0.1.5)"), "{warning}");
     }
 
     #[test]
@@ -210,7 +304,7 @@ mod tests {
         assert!(text.contains("last error: Can't upload ~/ProtonDrive/secret.pdf"), "{text}");
         assert!(!text.contains("/home/u") && !text.contains('@'), "{text}");
         let mut other = sample();
-        other.last_error = Some("Can't read /home/user2/a".into());
-        assert!(diagnostics_text(&other, "/home/u", true).contains("/home/user2/a"), "another home stays whole");
+        other.last_error = Some("Can't read /home/user/a".into());
+        assert!(diagnostics_text(&other, "/home/u", true).contains("/home/user/a"), "another home stays whole");
     }
 }
