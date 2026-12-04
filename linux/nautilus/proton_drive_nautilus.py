@@ -55,6 +55,11 @@ NOT_RUNNING = "Proton Drive isn't running"
 UNKNOWN = object()  # a state not fetched yet (None is "no emblem": a local item matching an ignore pattern)
 
 
+def read_only(state):
+    """Whether a state from /fm/states is of something shared with the user (#648)."""
+    return isinstance(state, dict) and state.get("readOnly") is True
+
+
 # The AppImage has no files on the host to run, and Files doesn't have $APPIMAGE. So each run of it writes its
 # path in the app's data folder (#554), and these find it. Nothing here changes a package install.
 def _data_home():
@@ -650,7 +655,8 @@ class ProtonDriveFiles:
         """Which of pin, free and hide to offer for a selection inside the drive (see the plan's Task 5)."""
         states = [self.state_of(p) for p in paths]
         acting = [s for s in states if s is not None]
-        if not acting:
+        # What is shared with the user is read-only: none of the drive's actions apply (#648)
+        if not acting or any(read_only(s) for s in acting):
             return []
         known = lambda s: s is not UNKNOWN  # noqa: E731
         actions = []
@@ -665,8 +671,10 @@ class ProtonDriveFiles:
     def share_items_for(self, paths):
         """Which sharing items to offer: Share… and Copy Link for exactly one item inside the drive (not the drive itself, not a
         file it keeps for itself, not one an ignore pattern leaves out of the drive)."""
-        if len(paths) == 1 and self.selection(paths) == "items" and self.state_of(paths[0]) is not None:
-            return ["share", "copy-link"]
+        if len(paths) == 1 and self.selection(paths) == "items":
+            state = self.state_of(paths[0])
+            if state is not None and not read_only(state):
+                return ["share", "copy-link"]
         return []
 
     def share(self, path):

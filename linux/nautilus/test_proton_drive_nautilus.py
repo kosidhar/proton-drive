@@ -493,6 +493,26 @@ class MenuTest(unittest.TestCase):
         # no state (what a Docs or Sheets placeholder has too): no Share or Copy Link either
         self.assertEqual(self.h.files.share_items_for([f"{ROOT}/Docs/.git"]), [])
 
+    def test_nothing_shared_with_you_gets_the_drives_actions(self):
+        # #648: the read-only Shared with me folder: the daemon marks its files read-only, and the folder itself has
+        # no state at the top
+        shared = f"{ROOT}/Shared with me"
+        h = Harness({
+            states_query(ROOT): {"self": None, "children": {"Shared with me": None, "Docs": {"availability": "pinned", "transfer": None}}},
+            states_query(shared): {"self": None, "children": {
+                "a.txt": {"availability": "downloaded", "transfer": None, "readOnly": True},
+                "Team": None,
+            }},
+        })
+        for path in (shared, f"{ROOT}/Docs", f"{shared}/a.txt", f"{shared}/Team"):
+            h.files.file_info(FakeFile(path))
+        h.release()
+        for paths in ([shared], [f"{shared}/a.txt"], [f"{shared}/Team"], [f"{shared}/a.txt", f"{ROOT}/Docs"]):
+            self.assertEqual(h.files.actions_for(paths), [], paths)
+        for path in (shared, f"{shared}/a.txt", f"{shared}/Team"):
+            self.assertEqual(h.files.share_items_for([path]), [], path)
+        self.assertEqual(h.files.actions_for([f"{ROOT}/Docs"]), ["free", "hide"])
+
     def test_what_kind_of_selection(self):
         self.assertEqual(self.h.files.selection([f"{ROOT}/Docs/a.txt"]), "items")
         self.assertEqual(self.h.files.selection([ROOT]), "drive")

@@ -205,7 +205,11 @@ function withSharedStates(source: FileManagerSource, opts: ControlServerOptions)
         ...source,
         states: (rel) => {
             const shared = sharedPath(rel, opts);
-            return shared ? shared.drive.states(shared.rel) : source.states(rel);
+            if (shared) return shared.drive.states(shared.rel);
+            const states = source.states(rel);
+            // At the top, the folder itself: no icon, and none of the drive's actions (#648)
+            const routing = rel === '' && states ? sharedRouting(opts) : null;
+            return routing && states ? { ...states, children: { ...states.children, [routing.root]: null } } : states;
         },
     };
 }
@@ -635,6 +639,10 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
                 if (typeof body?.path !== 'string') return jsonError('Missing path');
                 if (typeof body.action !== 'string' || !ACTIONS.includes(body.action)) {
                     return jsonError(`Unknown action: ${String(body.action)}`);
+                }
+                // Dolphin's menu offers them everywhere in the drive, and runs the CLI, which asks here (#648)
+                if (sharedPath(body.path, opts)) {
+                    return jsonError("Items shared with you are read-only: they can't be kept on this device, freed or hidden");
                 }
                 // A free may keep what is marked Always keep below it (#296); without it, the free is as before
                 const { keepPinned } = body;

@@ -9562,6 +9562,8 @@ export type Transfer = 'syncing' | 'error' | 'conflict' | null;
 export interface ItemState {
     availability: 'pinned' | 'downloaded' | 'partial' | 'online-only';
     transfer: Transfer;
+    // Shared with the user (the drive's Shared with me folder): the file managers offer none of the drive's actions (#648)
+    readOnly?: true;
 }
 export interface FolderStates {
     self: ItemState | null; // null for the root
