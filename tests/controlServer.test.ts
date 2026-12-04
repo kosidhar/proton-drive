@@ -1022,6 +1022,21 @@ describe('the Shared with me folder in the drive (#629)', () => {
         expect(engine.driveCalls.filter((c) => c[0] !== 'children')).toEqual([]);
     });
 
+    test('a path written with extra slashes is refused EROFS too, and the engine is never asked (#633)', async () => {
+        const { socketPath, engine } = await startWith();
+        const refused = [
+            await post(socketPath, '/vfs/rename', { from: 'a.txt', to: '/Shared with me/a.txt' }),
+            await post(socketPath, '/vfs/rename', { from: 'Shared with me/Team/a.txt/', to: 'a.txt' }),
+            await post(socketPath, '/vfs/delete', { path: '//Shared with me/Team' }),
+            await post(socketPath, '/vfs/truncate', { path: '/Shared with me/Team/a.txt' }),
+        ];
+        for (const res of refused) {
+            expect(res.status).toBe(400);
+            expect(((await res.json()) as { code: string }).code).toBe('EROFS');
+        }
+        expect(engine.driveCalls.filter((c) => c[0] !== 'children')).toEqual([]);
+    });
+
     test('without the service, or signed out, nothing changes', async () => {
         for (const opts of [{ shared: null }, { signedIn: false }]) {
             const { socketPath, engine } = await startWith(opts);

@@ -459,6 +459,12 @@ impl Failure {
 }
 
 /// The errno for a change the daemon refused: its own, when it is one this call can give, else EIO, which is logged.
+// What the daemon may answer a delete with, passed on to the caller; anything else is EIO
+// (EROFS: the Shared with me folder, which this helper may not know by that name yet, #633)
+const UNLINK_ERRNOS: &[i32] = &[libc::ENOENT, libc::EACCES, libc::EPERM, libc::EROFS, libc::EISDIR, libc::EIO];
+const RMDIR_ERRNOS: &[i32] = &[libc::ENOENT, libc::EACCES, libc::ENOTEMPTY, libc::EPERM, libc::EROFS, libc::EIO];
+const TRASH_ERRNOS: &[i32] = &[libc::ENOENT, libc::EACCES, libc::EPERM, libc::EROFS, libc::EIO];
+
 fn refusal(what: &str, err: DaemonError, allowed: &[i32]) -> Failure {
     let errno = if allowed.contains(&err.errno) { err.errno } else { libc::EIO };
     let line = (errno == libc::EIO).then(|| format!("protondrive-vfs: couldn't {what}: {}", err.message));
@@ -959,6 +965,12 @@ impl State {
 
     /// Why a change to `rel` is refused because it is in the read-only Shared with me folder, or is that folder (#629):
     /// every handler that changes anything asks first, for each path it touches.
+    /// Links aren't made in the drive: EROFS from or into the Shared with me folder, as every change there (#633)
+    fn link_refusal(&self, from: Option<&Path>, to: &Path) -> Errno {
+        let shared = self.is_shared_path(to) || from.is_some_and(|f| self.is_shared_path(f));
+        if shared { Errno::EROFS } else { Errno::EPERM }
+    }
+
     fn shared_refusal(&self, rel: &Path) -> Option<Errno> {
         self.is_shared_path(rel).then_some(Errno::EROFS)
     }
@@ -1273,7 +1285,7 @@ impl State {
             Ok(()) => {}
             Err(err) if err.errno == libc::EEXIST => {}
             Err(err) => {
-                let allowed = [libc::ENOENT, libc::EACCES, libc::EPERM, libc::EIO];
+                let allowed = [libc::ENOENT, libc::EACCES, libc::EPERM, libc::EROFS, libc::EIO];
                 return Err(self.refused(&format!("empty {rel_str:?}"), err, &allowed));
             }
         }
@@ -1497,7 +1509,7 @@ impl State {
                 Ok(())
             }
             Err(err) => {
-                let allowed = [libc::ENOENT, libc::EEXIST, libc::EACCES, libc::EXDEV, libc::EPERM, libc::EIO];
+                let allowed = [libc::ENOENT, libc::EEXIST, libc::EACCES, libc::EXDEV, libc::EPERM, libc::EROFS, libc::EIO];
                 Err(self.refused(&format!("rename {from_str:?} to {to_str:?}"), err, &allowed))
             }
         }
@@ -1695,11 +1707,7 @@ impl State {
                 reply.ok()
             }
             Err(err) => {
-                let allowed: &[i32] = if removal == Removal::Rmdir {
-                    &[libc::ENOENT, libc::EACCES, libc::ENOTEMPTY, libc::EPERM, libc::EIO]
-                } else {
-                    &[libc::ENOENT, libc::EACCES, libc::EPERM, libc::EISDIR, libc::EIO]
-                };
+                let allowed = if removal == Removal::Rmdir { RMDIR_ERRNOS } else { UNLINK_ERRNOS };
                 s.reply_refused(reply, &format!("delete {rel_str:?}"), err, allowed)
             }
         });
@@ -1722,8 +1730,7 @@ impl State {
                 }
             }
             Err(err) => {
-                let allowed = [libc::ENOENT, libc::EACCES, libc::EPERM, libc::EIO];
-                s.reply_refused(reply, &format!("move {from_str:?} to the trash"), err, &allowed)
+                s.reply_refused(reply, &format!("move {from_str:?} to the trash"), err, TRASH_ERRNOS)
             }
         });
     }
@@ -1790,6 +1797,10 @@ impl State {
         }
         if self.is_unlinker(pid) {
             return Some(if self.take_announced_gone_if_absent(rel) { Ok(()) } else { Err(Errno::EPERM) });
+        }
+        // Read-only, a Doc there included (#629, #633)
+        if let Some(errno) = self.shared_refusal(rel) {
+            return Some(Err(errno));
         }
         // A document is only ever removed in the cloud, by its owner there (#430)
         if self.is_cached_placeholder(rel) {
@@ -2096,12 +2107,17 @@ impl Filesystem for DriveFs {
         reply.error(Errno::EPERM);
     }
 
-    fn symlink(&self, _req: &Request, _parent: INodeNo, _link_name: &OsStr, _target: &Path, reply: ReplyEntry) {
-        reply.error(Errno::EPERM);
+    fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, _target: &Path, reply: ReplyEntry) {
+        let s = &self.state;
+        let Some(parent_rel) = s.path_of(parent) else { return reply.error(Errno::ENOENT) };
+        reply.error(s.link_refusal(None, &parent_rel.join(link_name)));
     }
 
-    fn link(&self, _req: &Request, _ino: INodeNo, _newparent: INodeNo, _newname: &OsStr, reply: ReplyEntry) {
-        reply.error(Errno::EPERM);
+    fn link(&self, _req: &Request, ino: INodeNo, newparent: INodeNo, newname: &OsStr, reply: ReplyEntry) {
+        let s = &self.state;
+        let Some(parent_rel) = s.path_of(newparent) else { return reply.error(Errno::ENOENT) };
+        let from = s.path_of(ino);
+        reply.error(s.link_refusal(from.as_deref(), &parent_rel.join(newname)));
     }
 
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
@@ -2160,10 +2176,7 @@ impl Filesystem for DriveFs {
         match s.remove_here(&rel, Removal::Unlink, req.pid()) {
             Some(Ok(())) => reply.ok(),
             Some(Err(errno)) => reply.error(errno),
-            None => match s.shared_refusal(&rel) {
-                Some(errno) => reply.error(errno),
-                None => s.delete(rel, Removal::Unlink, reply),
-            },
+            None => s.delete(rel, Removal::Unlink, reply),
         }
     }
 
@@ -2177,10 +2190,7 @@ impl Filesystem for DriveFs {
         match s.remove_here(&rel, Removal::Rmdir, req.pid()) {
             Some(Ok(())) => reply.ok(),
             Some(Err(errno)) => reply.error(errno),
-            None => match s.shared_refusal(&rel) {
-                Some(errno) => reply.error(errno),
-                None => s.delete(rel, Removal::Rmdir, reply),
-            },
+            None => s.delete(rel, Removal::Rmdir, reply),
         }
     }
 
@@ -4018,7 +4028,9 @@ mod tests {
                     {"name":"Docs","type":"folder","size":0,"mtimeMs":5}]"#
             } else if line.starts_with("GET /vfs/children?path=Shared%20with%20me ") {
                 r#"[{"name":"Team","type":"folder","size":0,"mtimeMs":5,"shared":true},
-                    {"name":"a.txt","type":"file","size":12,"mtimeMs":5,"shared":true}]"#
+                    {"name":"a.txt","type":"file","size":12,"mtimeMs":5,"shared":true},
+                    {"name":"Notes.protondoc","type":"file","size":2,"mtimeMs":5,"shared":true,
+                     "placeholder":{"kind":"doc","content":"{}"}}]"#
             } else if line.starts_with("GET /vfs/children") {
                 "[]"
             } else if line.starts_with("POST /vfs/hydrate") {
@@ -4056,6 +4068,43 @@ mod tests {
         assert!(!s.is_shared_path(Path::new("Shared with me/x.txt")));
         assert_eq!(s.shared_refusal(Path::new("Shared with me/x.txt")), None);
         assert!(matches!(s.resolve(Path::new("Shared with me")), Some(Node::Local(_))));
+    }
+
+    #[test]
+    fn a_shared_doc_or_folder_is_erofs_to_delete_and_links_there_too() {
+        let g = shared_drive("shared-erofs-delete", || r#"{"ok":true}"#.into());
+        let s = &g.drive.state;
+        s.listing(Path::new(""));
+        s.listing(Path::new("Shared with me"));
+        // A Doc elsewhere is EPERM to delete (#430), but in the read-only folder EROFS, as everything there (#633)
+        let doc = Path::new("Shared with me/Notes.protondoc");
+        assert_eq!(s.remove_here(doc, Removal::Unlink, 0), Some(Err(Errno::EROFS)));
+        assert_eq!(s.remove_here(Path::new("Shared with me/Team"), Removal::Rmdir, 0), Some(Err(Errno::EROFS)));
+        assert_eq!(s.remove_here(Path::new("Shared with me/a.txt"), Removal::Unlink, 0), Some(Err(Errno::EROFS)));
+        // Links: EROFS in the folder, from it or into it, EPERM elsewhere in the drive as always
+        let shared = Path::new("Shared with me/a.txt");
+        assert_eq!(s.link_refusal(None, Path::new("Shared with me/l")), Errno::EROFS);
+        assert_eq!(s.link_refusal(Some(shared), Path::new("Docs/l")), Errno::EROFS);
+        assert_eq!(s.link_refusal(Some(Path::new("Docs/x")), Path::new("Docs/l")), Errno::EPERM);
+        assert_eq!(s.link_refusal(None, Path::new("Docs/l")), Errno::EPERM);
+    }
+
+    #[test]
+    fn the_daemons_erofs_reaches_the_caller_when_the_helper_doesnt_know_the_folder_yet() {
+        let g = scripted("daemon-erofs", None, |line, _| {
+            if line.starts_with("GET /vfs/children") {
+                return (200, r#"{"entries":[{"name":"x.txt","type":"file","size":3,"mtimeMs":0}]}"#.into());
+            }
+            (400, r#"{"error":"Shared with me is read-only","code":"EROFS"}"#.into())
+        });
+        let s = &g.drive.state;
+        let rel = Path::new("x.txt");
+        assert_eq!(s.make_empty(rel), Err(Errno::EROFS));
+        assert_eq!(s.rename_through_daemon(rel, "x.txt", Path::new("y.txt"), "y.txt", false, 0), Err(Errno::EROFS));
+        for (removal, allowed) in [(Removal::Unlink, UNLINK_ERRNOS), (Removal::Rmdir, RMDIR_ERRNOS), (Removal::Trash, TRASH_ERRNOS)] {
+            let err = s.daemon.delete("x.txt", removal).unwrap_err();
+            assert_eq!(refusal("delete", err, allowed).errno, Errno::EROFS);
+        }
     }
 
     #[test]
