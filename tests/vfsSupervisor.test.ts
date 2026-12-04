@@ -379,6 +379,9 @@ describe('VfsSupervisor: preparing the mount point', () => {
             h.backing,
             '--socket',
             path.join(h.root, 'control.sock'),
+            // Where the Shared with me folder's opened files are (#629): the helper opens nothing shared outside it
+            '--shared-cache',
+            path.join(h.appDir, 'shared-cache'),
         ]);
     });
 

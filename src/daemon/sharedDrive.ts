@@ -9,7 +9,7 @@ import { loadSharedWithMe } from '../sdk/paths';
 import { docRecordOf, placeholderContent, placeholderName } from '../sync/docNodes';
 import { DriveOpError, type VfsEntry } from '../sync/driveOps';
 import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
-import { downloadNames, TEMP_PREFIX } from './sharedWithMe';
+import { downloadNames, TEMP_PREFIX, type SharedWithMeService } from './sharedWithMe';
 
 // The virtual drive's read-only Shared with me folder (#629): what others share with the owner, as the Shared with me
 // page lists it, listed live from Proton and kept in memory for a minute. Nothing here touches the sync: no index, no
@@ -36,6 +36,18 @@ export function sharedRootName(taken: ReadonlySet<string>): string {
         const name = `${SHARED_ROOT_NAME} (${n})`;
         if (!taken.has(name)) return name;
     }
+}
+
+// The Shared with me page's service, with its Accept, Decline and Leave refreshing the folder once they succeed, so Files
+// shows the change at once
+export function refreshingShared(page: SharedWithMeService, refresh: () => void): SharedWithMeService {
+    const then =
+        <A extends unknown[]>(op: (...args: A) => Promise<void>) =>
+        async (...args: A) => {
+            await op(...args);
+            refresh();
+        };
+    return { ...page, accept: then(page.accept), decline: then(page.decline), leave: then(page.leave) };
 }
 
 export interface SharedEntry extends VfsEntry {

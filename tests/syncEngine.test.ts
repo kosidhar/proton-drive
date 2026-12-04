@@ -1079,6 +1079,18 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             });
         }
 
+        test("a SharedWithMeUpdated event tells the drive's Shared with me folder (#629)", async () => {
+            const { engine, fire } = setup();
+            await engine.start();
+            let told = 0;
+            engine.onSharedWithMeUpdated = () => {
+                told++;
+                throw new Error('a failure of the folder is not the sync\'s');
+            };
+            await fire({ type: DriveEventType.SharedWithMeUpdated, treeEventScopeId: 'core', eventId: 'evt-s1' } as DriveEvent);
+            expect(told).toBe(1);
+        });
+
         test('a pinned folder is synced, and a new file in it downloaded, before online-only folders are crawled', async () => {
             const { engine, add, log } = setup();
             add('Archive/Old/x.txt', 'x'); // online-only, and listed before Docs among the root's children

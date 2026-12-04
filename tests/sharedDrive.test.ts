@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NodeType } from '@protontech/drive-sdk';
 
-import { cacheFileName, createSharedDrive, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { cacheFileName, createSharedDrive, refreshingShared, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 
 // The read-only Shared with me folder of the virtual drive (#629): what others share with the owner, listed live
@@ -309,4 +310,27 @@ describe('the Shared with me folder: opening files (#629)', () => {
         await drive.sweep();
         expect(existsSync(cacheDir)).toBe(false);
     });
+});
+
+test("the page's Accept, Decline and Leave refresh the folder once they succeed, and only then (#629)", async () => {
+    let refreshed = 0;
+    const page = {
+        list: async () => ({ invitations: [], items: [] }),
+        accept: async () => {},
+        decline: async () => {},
+        leave: async (uid: string) => {
+            if (uid === 'bad') throw new Error('refused');
+        },
+        openUrl: async () => ({ url: 'u' }),
+        download: async () => ({ path: 'p' }),
+    } as SharedWithMeService;
+    const wrapped = refreshingShared(page, () => refreshed++);
+    await wrapped.accept('i1');
+    await wrapped.decline('i2');
+    await wrapped.leave('n1');
+    expect(refreshed).toBe(3);
+    await expect(wrapped.leave('bad')).rejects.toThrow('refused');
+    await wrapped.list();
+    await wrapped.download('n1');
+    expect(refreshed).toBe(3);
 });

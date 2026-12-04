@@ -460,6 +460,9 @@ export class ProtonDriveSyncEngine {
     private readonly policy: AvailabilityPolicy;
     // What changed, for the file manager's emblems (see StateEvents and the control socket's /fm/events)
     readonly stateEvents: StateEvents;
+    // Told of Proton's SharedWithMeUpdated event: the drive's Shared with me folder lists again (#629). Its failure is
+    // its own, never the sync's
+    onSharedWithMeUpdated: (() => void) | null = null;
     // Renames, moves and deletes made through the virtual drive that Proton Drive has yet to get, and the replay of them:
     // one at a time (replayRun), again when asked meanwhile (replayAgain), and, when asked during a sync pass, once its
     // walk is over (replayAfterPass): between two listings of its crawl of online-only folders, or after the pass (#235)
@@ -4052,6 +4055,12 @@ export class ProtonDriveSyncEngine {
         ) {
             if (event.type !== DriveEventType.SharedWithMeUpdated) {
                 this.onlineOnlyCrawlDue = true; // Changes may have been missed anywhere, online-only folders included
+            } else {
+                try {
+                    this.onSharedWithMeUpdated?.();
+                } catch (e) {
+                    this.logger.warn(`Shared with me: ${e instanceof Error ? e.message : String(e)}`);
+                }
             }
             await this.reconcileNow();
             return;
