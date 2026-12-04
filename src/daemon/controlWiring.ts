@@ -30,6 +30,8 @@ export function controlServerOptions(deps: {
     sharedWithMe?: ControlServerOptions['sharedWithMe'];
     shareSignedIn?: ControlServerOptions['shareSignedIn'];
     shareLog?: ControlServerOptions['shareLog'];
+    sharedDrive?: ControlServerOptions['sharedDrive'];
+    localTopNames?: ControlServerOptions['localTopNames'];
 }): ControlServerOptions {
     const { socketPath, engine, drive, stateDb } = deps;
     return {
@@ -41,6 +43,8 @@ export function controlServerOptions(deps: {
         sharedWithMe: deps.sharedWithMe,
         shareSignedIn: deps.shareSignedIn,
         shareLog: deps.shareLog,
+        sharedDrive: deps.sharedDrive,
+        localTopNames: deps.localTopNames,
         driveMove: (action, from, to) => drive.resolveMove(action, from, to),
         driveSettings: (change) =>
             driveSettings(change, {

@@ -481,7 +481,7 @@ export class VfsSupervisor {
     }
 
     private spawnHelper(): HelperProcess {
-        const { logPath, helperPath, mountpoint, backingDir, socketPath } = this.opts;
+        const { logPath, helperPath, mountpoint, backingDir, socketPath, appDir } = this.opts;
         // A file, never a pipe: a daemon too busy to drain a pipe would block the helper mid-reply, and with it every
         // app waiting on the drive
         try {
@@ -493,7 +493,9 @@ export class VfsSupervisor {
         try {
             fchmodSync(fd, 0o600); // it names the user's files, and may predate this mode
             writeSync(fd, `--- ${new Date().toISOString()} starting protondrive-vfs on ${mountpoint}\n`);
-            return this.spawn([helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath], {
+            // The Shared with me folder's opened files are downloaded there, and the helper opens none from elsewhere (#629)
+            const sharedCache = path.join(appDir, 'shared-cache');
+            return this.spawn([helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache], {
                 stdin: 'ignore',
                 stdout: fd,
                 stderr: fd,

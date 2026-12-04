@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -22,7 +23,7 @@ import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 import { APP_PACKAGE_VERSION } from '../version';
-import type { Logger } from '@protontech/drive-sdk';
+import type { Logger, NodeEntity } from '@protontech/drive-sdk';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
 import { resolveDownloadsDir } from './downloadsDir';
@@ -30,6 +31,7 @@ import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
+import { createSharedDrive, refreshingShared, sharedRootName } from './sharedDrive';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
@@ -151,6 +153,47 @@ export async function startSyncDaemon(options: {
                 onHelperStart: () => engine.clearDriveWriting(),
             }),
     });
+
+    // The drive's read-only Shared with me folder (#629): listed live, its opened files in a cache of their own, never in
+    // the backing store or the sync folder
+    const freeBytes = async (dir: string) => {
+        const fs = await statfs(dir);
+        return Number(fs.bavail) * Number(fs.bsize);
+    };
+    const fetchSharedFile = async (node: NodeEntity, toPath: string) => {
+        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath });
+        if (result.status !== 'downloaded') throw new ShareError('This file can only be opened on drive.proton.me');
+    };
+    const sharedDrive = createSharedDrive({
+        sdk: runtime.sdk,
+        now: Date.now,
+        cacheDir: path.join(appDir, 'shared-cache'),
+        fetchFile: fetchSharedFile,
+        freeBytes,
+        blockedApps: () => stateDb.getSettings().blockedApps,
+        logger: redactingLogger(runtime.logger),
+    });
+    // The names at the top of the backing store: one only here keeps its name against the folder too
+    const localTopNames = () => {
+        try {
+            return readdirSync(backingDir);
+        } catch {
+            return [];
+        }
+    };
+    // The folder lists again, and the file manager and the helper are told it changed
+    const refreshShared = () => {
+        sharedDrive.invalidate();
+        try {
+            engine.stateEvents.touchSubtree(sharedRootName(new Set([...engine.vfsChildren('').map((e) => e.name), ...localTopNames()])));
+        } catch {
+            // The engine can't list now: the helper lists the folder again within a minute
+        }
+    };
+    engine.onSharedWithMeUpdated = refreshShared;
+    const sweepShared = () => void sharedDrive.sweep().catch((e: unknown) => runtime.logger.warn(`Shared with me: the cache sweep failed: ${String(e)}`));
+    sweepShared();
+    setInterval(sweepShared, 86_400_000).unref();
 
     let cachedAccount: ProtonAccountInfo | null = null;
     let lastAccountFetchMs = 0;
@@ -325,6 +368,8 @@ export async function startSyncDaemon(options: {
         await engine.stop();
         await runtime.auth.logout();
         await runtime.clearCaches();
+        // What was shared with this account leaves this computer with it
+        await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
         cachedAccount = null;
         engine.stateEvents.reset(); // the file manager's emblems start over
         stateDb.logActivity({
@@ -571,21 +616,20 @@ export async function startSyncDaemon(options: {
                     logActivity: (entry) => stateDb.logActivity(entry),
                     now: Date.now,
                 }),
-                sharedWithMe: createSharedWithMeService({
-                    sdk: runtime.sdk,
-                    logActivity: (entry) => stateDb.logActivity(entry),
-                    now: Date.now,
-                    downloadsDir: () => resolveDownloadsDir(),
-                    freeBytes: async (dir) => {
-                        const fs = await statfs(dir);
-                        return Number(fs.bavail) * Number(fs.bsize);
-                    },
-                    fetchFile: async (node, toPath) => {
-                        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath });
-                        if (result.status !== 'downloaded') throw new ShareError('This file can only be opened on drive.proton.me');
-                    },
-                    logError: (line) => runtime.logger.error(line),
-                }),
+                sharedWithMe: refreshingShared(
+                    createSharedWithMeService({
+                        sdk: runtime.sdk,
+                        logActivity: (entry) => stateDb.logActivity(entry),
+                        now: Date.now,
+                        downloadsDir: () => resolveDownloadsDir(),
+                        freeBytes,
+                        fetchFile: fetchSharedFile,
+                        logError: (line) => runtime.logger.error(line),
+                    }),
+                    refreshShared,
+                ),
+                sharedDrive,
+                localTopNames,
                 shareSignedIn: () => runtime.auth.isLoggedIn(),
                 shareLog: (line) => runtime.logger.error(line),
                 // The drive's size (#181): what the account uses of its storage, from what the app shows (asked of the

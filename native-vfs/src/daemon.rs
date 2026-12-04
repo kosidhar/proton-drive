@@ -17,6 +17,8 @@ use crate::listing::{Entry, Kind};
 
 /// A listing answers fast; a lookup waits no longer than this when the daemon is stuck.
 pub const CHILDREN_TIMEOUT: Duration = Duration::from_secs(3);
+/// A listing in the Shared with me folder is fetched live from Proton the first time (#629): it may take this long.
+pub const SHARED_CHILDREN_TIMEOUT: Duration = Duration::from_secs(20);
 /// The account's storage is a small read the daemon answers from what it knows (#181).
 pub const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A download for an open completes or fails within 30 minutes.
@@ -90,6 +92,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct DaemonClient {
     socket: PathBuf,
     children_timeout: Duration,
+    shared_children_timeout: Duration,
     listing_backoff_until: Mutex<Option<Instant>>,
     last_logged: Mutex<Option<Instant>>,
 }
@@ -99,6 +102,7 @@ impl DaemonClient {
         DaemonClient {
             socket,
             children_timeout: CHILDREN_TIMEOUT,
+            shared_children_timeout: SHARED_CHILDREN_TIMEOUT,
             listing_backoff_until: Mutex::new(None),
             last_logged: Mutex::new(None),
         }
@@ -118,44 +122,76 @@ impl DaemonClient {
     #[cfg(test)]
     fn with_children_timeout(mut self, timeout: Duration) -> Self {
         self.children_timeout = timeout;
+        self.shared_children_timeout = timeout;
         self
     }
 
-    /// The cloud's entries of a folder (relPath inside My files, '' for the top), downloaded ones included.
-    pub fn children(&self, rel: &str) -> Result<Vec<Entry>, DaemonError> {
-        let target = format!("/vfs/children?path={}", encode_query_value(rel));
-        parse_children(self.request("GET", &target, None, self.children_timeout, &|| false)?)
+    #[cfg(test)]
+    fn children(&self, rel: &str) -> Result<Vec<Entry>, DaemonError> {
+        self.children_within(rel, self.children_timeout)
     }
 
-    /// The cloud's entries, or none when the daemon can't say: the backing store's entries still show. Once the
-    /// daemon is found stuck, listings skip it for a few seconds, so a hung daemon doesn't cost every lookup the
-    /// whole timeout (a daemon that is gone fails at once, and is asked again next time).
-    pub fn children_or_empty(&self, rel: &str) -> Vec<Entry> {
-        if lock(&self.listing_backoff_until).is_some_and(|until| Instant::now() < until) {
-            return Vec::new();
+    /// The cloud's entries of a folder (relPath inside My files, '' for the top), downloaded ones included, waiting at
+    /// most `timeout` (see listing_timeout).
+    pub fn children_within(&self, rel: &str, timeout: Duration) -> Result<Vec<Entry>, DaemonError> {
+        let target = format!("/vfs/children?path={}", encode_query_value(rel));
+        parse_children(self.request("GET", &target, None, timeout, &|| false)?)
+    }
+
+    /// How long a listing waits: longer in the Shared with me folder, which the daemon may have to ask Proton for.
+    pub fn listing_timeout(&self, shared: bool) -> Duration {
+        if shared {
+            self.shared_children_timeout
+        } else {
+            self.children_timeout
         }
-        self.children(rel).unwrap_or_else(|err| {
-            if err.stuck {
-                *lock(&self.listing_backoff_until) = Some(Instant::now() + LISTING_BACKOFF);
+    }
+
+    #[cfg(test)]
+    fn children_or_empty(&self, rel: &str) -> Vec<Entry> {
+        self.children_or_none(rel, false).unwrap_or_default()
+    }
+
+    /// The cloud's entries, or None when the daemon can't say: the backing store's entries still show. Once the
+    /// daemon is found stuck, listings skip it for a few seconds, so a hung daemon doesn't cost every lookup the
+    /// whole timeout (a daemon that is gone fails at once, and is asked again next time). A listing in the Shared with
+    /// me folder (`shared`) waits longer, and its slowness may be Proton's: it never makes the others skip the daemon.
+    pub fn children_or_none(&self, rel: &str, shared: bool) -> Option<Vec<Entry>> {
+        if lock(&self.listing_backoff_until).is_some_and(|until| Instant::now() < until) {
+            return None;
+        }
+        match self.children_within(rel, self.listing_timeout(shared)) {
+            Ok(entries) => Some(entries),
+            Err(err) => {
+                if err.stuck && !shared {
+                    *lock(&self.listing_backoff_until) = Some(Instant::now() + LISTING_BACKOFF);
+                }
+                let mut last = lock(&self.last_logged);
+                if last.is_none_or(|at| at.elapsed() >= LOG_EVERY) {
+                    *last = Some(Instant::now());
+                    log!("protondrive-vfs: can't list {rel:?} from the daemon, showing local files only: {}", err.message);
+                }
+                None
             }
-            let mut last = lock(&self.last_logged);
-            if last.is_none_or(|at| at.elapsed() >= LOG_EVERY) {
-                *last = Some(Instant::now());
-                log!("protondrive-vfs: can't list {rel:?} from the daemon, showing local files only: {}", err.message);
-            }
-            Vec::new()
-        })
+        }
     }
 
     /// Waits for the daemon to download the file into the backing store, giving up with EINTR as soon as
     /// `interrupted` says so (it is asked every half second). `opener` is the name (comm) of the app that opened it:
-    /// the daemon refuses an app the user blocked, and tells the user when one app downloads many files.
-    pub fn hydrate(&self, rel: &str, opener: Option<&str>, interrupted: &dyn Fn() -> bool) -> Result<(), DaemonError> {
+    /// the daemon refuses an app the user blocked, and tells the user when one app downloads many files. A file of the
+    /// Shared with me folder goes to a cache of its own instead, and the answer names it (#629).
+    pub fn hydrate(
+        &self,
+        rel: &str,
+        opener: Option<&str>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<PathBuf>, DaemonError> {
         let mut body = serde_json::json!({ "path": rel });
         if let Some(opener) = opener {
             body["opener"] = serde_json::Value::from(opener);
         }
-        self.request("POST", "/vfs/hydrate", Some(&body), HYDRATE_TIMEOUT, interrupted).map(|_| ())
+        let answer = self.request("POST", "/vfs/hydrate", Some(&body), HYDRATE_TIMEOUT, interrupted)?;
+        Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
     }
 
     /// Renames or moves an item of the drive: the daemon does all of it (the local copy, its records, the listing, and
@@ -317,6 +353,9 @@ fn errno_of_code(code: Option<&str>) -> i32 {
         Some("ENOSPC") => libc::ENOSPC,
         // A Docs or Sheets placeholder, which can't be changed (#430)
         Some("EPERM") => libc::EPERM,
+        // The read-only Shared with me folder, and a file on the way to a path in it (#629)
+        Some("EROFS") => libc::EROFS,
+        Some("ENOTDIR") => libc::ENOTDIR,
         _ => libc::EIO,
     }
 }
@@ -336,6 +375,9 @@ struct WireEntry {
     mtime_ms: f64,
     /// A Docs or Sheets document: the content of the read-only file the drive shows for it (#430)
     placeholder: Option<WirePlaceholder>,
+    /// In the Shared with me folder, or the folder itself (#629)
+    #[serde(default)]
+    shared: bool,
 }
 
 #[derive(Deserialize)]
@@ -367,7 +409,7 @@ fn parse_children(body: serde_json::Value) -> Result<Vec<Entry>, DaemonError> {
                 _ => None,
             };
             let size = placeholder.as_ref().map_or(e.size as u64, |p| p.len() as u64);
-            Some(Entry { name: e.name.into(), kind, size, mtime, local: false, placeholder })
+            Some(Entry { name: e.name.into(), kind, size, mtime, local: false, placeholder, shared: e.shared })
         })
         .collect())
 }
@@ -606,6 +648,9 @@ mod tests {
         assert_eq!(errno_of_code(Some("EPERM")), libc::EPERM);
         // A download for an open that would leave the system disk under the reserve (#301)
         assert_eq!(errno_of_code(Some("ENOSPC")), libc::ENOSPC);
+        // A change in the read-only Shared with me folder, and a file on the way to a path in it (#629)
+        assert_eq!(errno_of_code(Some("EROFS")), libc::EROFS);
+        assert_eq!(errno_of_code(Some("ENOTDIR")), libc::ENOTDIR);
         assert_eq!(errno_of_code(Some("EWHAT")), libc::EIO);
         assert_eq!(errno_of_code(None), libc::EIO);
     }
@@ -708,14 +753,42 @@ mod tests {
     #[test]
     fn a_hydrate_says_which_app_opened_the_file_when_it_is_known() {
         let (client, bodies) = serve_recording("opener", "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
-        assert_eq!(client.hydrate("Docs/a b.txt", Some("rg"), &|| false), Ok(()));
-        assert_eq!(client.hydrate("Docs/a b.txt", None, &|| false), Ok(()));
+        assert_eq!(client.hydrate("Docs/a b.txt", Some("rg"), &|| false), Ok(None));
+        assert_eq!(client.hydrate("Docs/a b.txt", None, &|| false), Ok(None));
         let _ = std::fs::remove_file(&client.socket);
         let got: Vec<serde_json::Value> = bodies.try_iter().collect();
         assert_eq!(
             got,
             [serde_json::json!({ "path": "Docs/a b.txt", "opener": "rg" }), serde_json::json!({ "path": "Docs/a b.txt" })]
         );
+    }
+
+    // A file of the Shared with me folder is downloaded into a cache of its own, which the daemon names (#629)
+    #[test]
+    fn a_hydrate_answers_the_path_the_daemon_names_if_any() {
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 33\r\n\r\n{\"ok\":true,\"path\":\"/cache/ab-cd\"}";
+        let (client, _bodies) = serve_recording("hydrate-path", reply);
+        assert_eq!(client.hydrate("Shared with me/a.txt", None, &|| false), Ok(Some(PathBuf::from("/cache/ab-cd"))));
+        let _ = std::fs::remove_file(&client.socket);
+    }
+
+    #[test]
+    fn a_shared_entry_is_marked_and_others_are_not() {
+        let body = serde_json::json!({ "entries": [
+            { "name": "Shared with me", "type": "folder", "size": 0, "mtimeMs": 0, "shared": true },
+            { "name": "Docs", "type": "folder", "size": 0, "mtimeMs": 0 },
+        ] });
+        let entries = parse_children(body).unwrap();
+        assert!(entries[0].shared);
+        assert!(!entries[1].shared);
+    }
+
+    #[test]
+    fn a_shared_listing_waits_longer_than_one_of_my_files() {
+        let client = DaemonClient::new(PathBuf::from("/nowhere.sock"));
+        assert_eq!(client.listing_timeout(false), CHILDREN_TIMEOUT);
+        assert_eq!(client.listing_timeout(true), SHARED_CHILDREN_TIMEOUT);
+        assert_eq!(SHARED_CHILDREN_TIMEOUT, Duration::from_secs(20));
     }
 
     #[test]
@@ -880,6 +953,28 @@ mod tests {
         assert_eq!(reply.unwrap_err(), libc::EIO);
         assert!(took < Duration::from_secs(1), "took {took:?}");
         drop((queued, listener));
+    }
+
+    #[test]
+    fn a_shared_listing_that_fails_slowly_never_backs_off_the_others() {
+        let socket = std::env::temp_dir().join(format!("protondrive-vfs-shared-backoff-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new(); // accepted, never answered
+            for stream in listener.incoming() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let client = DaemonClient::new(socket.clone()).with_children_timeout(Duration::from_millis(200));
+        assert!(client.children_or_none("Shared with me/Team", true).is_none());
+        assert!(client.children_or_none("Docs", false).is_none());
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2, "My files' listing asked the daemon");
     }
 
     #[test]

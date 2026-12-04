@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { defaultControlSocketPath, startControlServer } from '../src/daemon/controlServer';
 import { ListCancelled, type ShareService } from '../src/daemon/shareService';
+import type { SharedDrive } from '../src/daemon/sharedDrive';
 import { DriveOpError, type VfsEntry } from '../src/sync/driveOps';
 import { type AvailabilityAction, type AvailabilityResult, type FilesMissingAction, FilesMissingRefused } from '../src/sync/syncEngine';
 
@@ -914,5 +915,120 @@ describe('POST /account/start-fresh', () => {
         expect(res.status).toBe(409);
         expect(((await res.json()) as { error: string }).error).toContain('same Proton account');
         expect((await call(await startWith(), '/account/start-fresh', { method: 'POST', body: '{}' })).status).toBe(404);
+    });
+});
+
+describe('the Shared with me folder in the drive (#629)', () => {
+    function fakeShared() {
+        const calls: unknown[][] = [];
+        const drive: SharedDrive = {
+            async children(rel) {
+                calls.push(['children', rel]);
+                if (rel === 'Nope') throw new DriveOpError('ENOENT', 'Not in Shared with me');
+                return [{ name: 'Team', type: 'folder', size: 0, mtimeMs: 5, shared: true }];
+            },
+            async hydrate(rel, opener) {
+                calls.push(['hydrate', rel, opener]);
+                return { path: '/cache/abc-def' };
+            },
+            invalidate() {},
+            async clearCache() {},
+            async sweep() {},
+        };
+        return { drive, calls };
+    }
+
+    async function startWith(opts: { engine?: ReturnType<typeof makeFake>; signedIn?: boolean; shared?: SharedDrive | null; localTop?: string[] } = {}) {
+        const root = mkdtempSync(path.join(os.tmpdir(), 'pd-control-'));
+        cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+        const socketPath = path.join(root, 'control.sock');
+        const engine = opts.engine ?? makeFake();
+        const shared = opts.shared === undefined ? fakeShared().drive : opts.shared;
+        const server = await startControlServer({
+            socketPath,
+            engine: engine as never,
+            shareSignedIn: () => opts.signedIn ?? true,
+            ...(shared ? { sharedDrive: shared, localTopNames: () => opts.localTop ?? [] } : {}),
+        });
+        cleanups.push(() => server.stop());
+        return { socketPath, engine };
+    }
+    const names = async (res: Response) => ((await res.json()) as { entries: VfsEntry[] }).entries.map((e) => e.name);
+    const post = (socketPath: string, route: string, body: unknown) => call(socketPath, route, { method: 'POST', body: JSON.stringify(body) });
+
+    test('the top gains the shared folder while signed in, marked shared, and not when signed out', async () => {
+        const res = await call((await startWith()).socketPath, '/vfs/children?path=');
+        const entries = ((await res.json()) as { entries: Array<VfsEntry & { shared?: boolean }> }).entries;
+        expect(entries.map((e) => e.name)).toEqual(['Shared with me', 'Sub folder', 'résumé b.txt']);
+        expect(entries[0]).toMatchObject({ name: 'Shared with me', type: 'folder', size: 0, shared: true });
+        expect(entries.filter((e) => e.shared)).toHaveLength(1);
+        expect(await names(await call((await startWith({ signedIn: false })).socketPath, '/vfs/children?path='))).toEqual(['Sub folder', 'résumé b.txt']);
+    });
+
+    test('a path inside it goes to the service, never the engine', async () => {
+        const { drive, calls } = fakeShared();
+        const { socketPath, engine } = await startWith({ shared: drive });
+        expect(await names(await call(socketPath, `/vfs/children?path=${encodeURIComponent('Shared with me/Team')}`))).toEqual(['Team']);
+        expect(await names(await call(socketPath, `/vfs/children?path=${encodeURIComponent('Shared with me')}`))).toEqual(['Team']);
+        const nope = await call(socketPath, `/vfs/children?path=${encodeURIComponent('Shared with me/Nope')}`);
+        expect(nope.status).toBe(400);
+        expect(((await nope.json()) as { code: string }).code).toBe('ENOENT');
+        expect(calls).toEqual([['children', 'Team'], ['children', ''], ['children', 'Nope']]);
+        expect(engine.driveCalls.filter((c) => c[1] !== '')).toEqual([]);
+    });
+
+    test('a My files item of that name keeps it: the folder is Shared with me (1), and Shared with me/x is My files', async () => {
+        const engine = makeFake();
+        const list = engine.vfsChildren.bind(engine);
+        engine.vfsChildren = (rel: string) => (rel === '' ? [{ name: 'Shared with me', type: 'folder', size: 0, mtimeMs: 1 }] : list(rel));
+        const { drive, calls } = fakeShared();
+        const { socketPath } = await startWith({ engine, shared: drive });
+        expect(await names(await call(socketPath, '/vfs/children?path='))).toEqual(['Shared with me', 'Shared with me (1)']);
+        await call(socketPath, `/vfs/children?path=${encodeURIComponent('Shared with me/x')}`);
+        expect(engine.driveCalls).toContainEqual(['children', 'Shared with me/x']);
+        await call(socketPath, `/vfs/children?path=${encodeURIComponent('Shared with me (1)/Team')}`);
+        expect(calls).toEqual([['children', 'Team']]);
+    });
+
+    test('an item only in the backing store keeps the name too', async () => {
+        const { socketPath } = await startWith({ localTop: ['Shared with me'] });
+        expect(await names(await call(socketPath, '/vfs/children?path='))).toContain('Shared with me (1)');
+    });
+
+    test('an open of a shared file answers the cached path, with the opener', async () => {
+        const { drive, calls } = fakeShared();
+        const { socketPath, engine } = await startWith({ shared: drive });
+        const res = await post(socketPath, '/vfs/hydrate', { path: 'Shared with me/Team/a.txt', opener: 'gedit' });
+        expect(await res.json()).toEqual({ ok: true, path: '/cache/abc-def' });
+        expect(calls).toEqual([['hydrate', 'Team/a.txt', 'gedit']]);
+        expect(engine.driveCalls).toEqual([['children', '']]); // only to find the folder's name
+    });
+
+    test('a rename into, out of or within it, a delete and a truncate answer EROFS, and the engine is never asked', async () => {
+        const { socketPath, engine } = await startWith();
+        const refused = [
+            await post(socketPath, '/vfs/rename', { from: 'Shared with me/Team/a.txt', to: 'Shared with me/Team/b.txt' }),
+            await post(socketPath, '/vfs/rename', { from: 'Shared with me/Team/a.txt', to: 'a.txt' }),
+            await post(socketPath, '/vfs/rename', { from: 'a.txt', to: 'Shared with me/a.txt' }),
+            await post(socketPath, '/vfs/rename', { from: 'Shared with me', to: 'Elsewhere' }),
+            await post(socketPath, '/vfs/delete', { path: 'Shared with me/Team' }),
+            await post(socketPath, '/vfs/delete', { path: 'Shared with me', trash: true }),
+            await post(socketPath, '/vfs/truncate', { path: 'Shared with me/Team/a.txt' }),
+        ];
+        for (const res of refused) {
+            expect(res.status).toBe(400);
+            expect(((await res.json()) as { code: string }).code).toBe('EROFS');
+        }
+        expect(engine.driveCalls.filter((c) => c[0] !== 'children')).toEqual([]);
+    });
+
+    test('without the service, or signed out, nothing changes', async () => {
+        for (const opts of [{ shared: null }, { signedIn: false }]) {
+            const { socketPath, engine } = await startWith(opts);
+            await post(socketPath, '/vfs/delete', { path: 'Shared with me/x' });
+            await post(socketPath, '/vfs/hydrate', { path: 'Shared with me/x' });
+            expect(engine.driveCalls).toContainEqual(['delete', 'Shared with me/x', { onlyIfEmpty: false, trash: false }]);
+            expect(engine.driveCalls).toContainEqual(['hydrate', 'Shared with me/x']);
+        }
     });
 });

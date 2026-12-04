@@ -17,8 +17,21 @@ export interface VfsEntry {
 // something that can't be done to that item (putting back Proton Drive's version of a file it has none of), ENOSPC for a
 // download for an open that would leave this computer's disk with less than the drive's reserve (#301), EIO for anything
 // else (a failed download, say), EPERM for a change to a Proton Doc or Sheet's placeholder (they open in the browser), EISDIR for an unlink of a
-// folder (neither rmdir nor Move to Trash), which is refused before anything is trashed or removed (#432)
-export type DriveOpErrorCode = 'ENOENT' | 'EEXIST' | 'EACCES' | 'EIO' | 'EXDEV' | 'ENOTEMPTY' | 'EINVAL' | 'ENOSPC' | 'EPERM' | 'EISDIR';
+// folder (neither rmdir nor Move to Trash), which is refused before anything is trashed or removed (#432), ENOTDIR for a
+// file on the way to a path of the Shared with me folder, and EROFS for any change in that folder, which is read-only (#629)
+export type DriveOpErrorCode =
+    | 'ENOENT'
+    | 'EEXIST'
+    | 'EACCES'
+    | 'EIO'
+    | 'EXDEV'
+    | 'ENOTEMPTY'
+    | 'EINVAL'
+    | 'ENOSPC'
+    | 'EPERM'
+    | 'EISDIR'
+    | 'ENOTDIR'
+    | 'EROFS';
 
 export class DriveOpError extends Error {
     constructor(

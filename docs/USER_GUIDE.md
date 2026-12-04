@@ -128,7 +128,11 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   - your storage, with **Open in Files** and **Free up space…** for the whole drive.
 - **Shared:** everything you share, with its link, password, expiry and people, and quick actions for each.
 - **Shared with me:** invitations to accept or decline, and the items others shared with you, which you can open,
-  download or leave. They don't appear in the drive yet.
+  download or leave. With the virtual drive, they are in the drive too, in a **Shared with me** folder at its top
+  (`Shared with me (1)` if your own files already have an item of that name). It is read-only, whatever access you
+  were given: browse it, and open a file to download it, but nothing there can be changed, added or removed. Opened
+  files are kept in `~/.local/share/proton-drive-ubuntu/shared-cache/`, never in your own files, until you sign out or
+  don't open them for 30 days. Docs and Sheets open in the browser, as yours do.
 - **Activity:** what was synced, with a search.
 - **Settings:**
   - your account;

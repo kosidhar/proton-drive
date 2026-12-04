@@ -24,6 +24,9 @@ pub struct Entry {
     pub local: bool,
     /// A Proton Docs or Sheets document the helper serves read-only from memory: the bytes of its file (#430)
     pub placeholder: Option<Arc<[u8]>>,
+    /// In the read-only Shared with me folder, or that folder itself, as the daemon marks it (#629): never put in the
+    /// backing store, never changed
+    pub shared: bool,
 }
 
 /// The file GNOME reads the sidebar name from; the helper serves it read-only at the root.
@@ -55,6 +58,7 @@ pub fn read_local(dir: &Path) -> Vec<Entry> {
             mtime: meta.modified().unwrap_or(UNIX_EPOCH),
             local: true,
             placeholder: None,
+            shared: false,
         })
     })
     .collect()
@@ -77,6 +81,7 @@ pub fn merge_listing(local: Vec<Entry>, remote: Vec<Entry>, is_root: bool) -> Ve
             mtime: UNIX_EPOCH,
             local: true,
             placeholder: None,
+            shared: false,
         });
     }
     merged
@@ -87,11 +92,11 @@ mod tests {
     use super::*;
 
     fn file(name: &str, size: u64, local: bool) -> Entry {
-        Entry { name: name.into(), kind: Kind::File, size, mtime: UNIX_EPOCH, local, placeholder: None }
+        Entry { name: name.into(), kind: Kind::File, size, mtime: UNIX_EPOCH, local, placeholder: None, shared: false }
     }
 
     fn folder(name: &str, local: bool) -> Entry {
-        Entry { name: name.into(), kind: Kind::Folder, size: 0, mtime: UNIX_EPOCH, local, placeholder: None }
+        Entry { name: name.into(), kind: Kind::Folder, size: 0, mtime: UNIX_EPOCH, local, placeholder: None, shared: false }
     }
 
     fn names(entries: &[Entry]) -> Vec<&str> {

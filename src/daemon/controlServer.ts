@@ -3,7 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { DriveOpError } from '../sync/driveOps';
+import { DriveOpError, type VfsEntry } from '../sync/driveOps';
 import {
     type AvailabilityAction,
     ConflictRefusedError,
@@ -17,6 +17,7 @@ import { type FileManagerSource, FM_ROUTES, fileManagerRoute } from './fileManag
 import { parseSettingsRequest, type SettingsChange } from './settingsValidation';
 import { shareRoute } from './shareRoutes';
 import type { SharedWithMeService } from './sharedWithMe';
+import { SHARED_ROOT_NAME, sharedRootName, type SharedDrive, type SharedEntry } from './sharedDrive';
 import type { ShareService } from './shareService';
 import type { DriveMoveAction } from './vfsSupervisor';
 
@@ -76,6 +77,10 @@ export interface ControlServerOptions {
     // What is shared with the user (see SharedWithMeService), on the /share/with-me routes
     sharedWithMe?: SharedWithMeService;
     shareSignedIn?: () => boolean;
+    // The drive's read-only Shared with me folder (#629), there while shareSignedIn says so. localTopNames: the names at
+    // the top of the backing store, which keep theirs against the folder as the engine's do
+    sharedDrive?: SharedDrive;
+    localTopNames?: () => string[];
     // Where a share route's unexpected failure is logged (only the error's class)
     shareLog?: (line: string) => void;
     // Make a folder in the cloud, in the folder My files or elsewhere by its path; answers the folder made
@@ -160,19 +165,60 @@ async function jsonBody(req: Request): Promise<Record<string, unknown> | null> {
 
 type DriveEngine = ControlServerOptions['engine'];
 
+// The Shared with me folder (#629): the service, and the folder's name at the top, worked out on each request so an item
+// of My files, in Proton Drive or only here, keeps its name and the folder is numbered. Null without the service,
+// signed out, or while the engine can't list its top (its own routes then fail as they do). topNames: the engine's top,
+// when the caller has it
+function sharedRouting(opts: ControlServerOptions, topNames?: string[]): { drive: SharedDrive; root: string } | null {
+    if (!opts.sharedDrive || !(opts.shareSignedIn?.() ?? false)) return null;
+    try {
+        const taken = [...(topNames ?? opts.engine.vfsChildren('').map((e) => e.name)), ...(opts.localTopNames?.() ?? [])];
+        return { drive: opts.sharedDrive, root: sharedRootName(new Set(taken)) };
+    } catch {
+        return null;
+    }
+}
+
+// A drive path's place in the Shared with me folder ('' for the folder itself), or null for a path of My files. Only a
+// path that could start with the folder's name asks where the folder is
+function sharedPath(rel: string, opts: ControlServerOptions): { drive: SharedDrive; rel: string } | null {
+    if (!rel.startsWith(SHARED_ROOT_NAME)) return null;
+    const routing = sharedRouting(opts);
+    if (!routing) return null;
+    if (rel === routing.root) return { drive: routing.drive, rel: '' };
+    return rel.startsWith(`${routing.root}/`) ? { drive: routing.drive, rel: rel.slice(routing.root.length + 1) } : null;
+}
+
+function refuseShared(opts: ControlServerOptions, ...paths: string[]): void {
+    if (paths.some((p) => sharedPath(p, opts) !== null)) throw new DriveOpError('EROFS', 'Shared with me is read-only');
+}
+
+// The listing of the drive's top: My files' items, and the Shared with me folder, marked shared, while it is there
+function topListing(opts: ControlServerOptions, since: number): Array<VfsEntry | SharedEntry> {
+    const entries: Array<VfsEntry | SharedEntry> = opts.engine.vfsChildren('');
+    const routing = sharedRouting(opts, entries.map((e) => e.name));
+    if (!routing) return entries;
+    entries.push({ name: routing.root, type: 'folder', size: 0, mtimeMs: since, shared: true });
+    return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 // GET /vfs/children?path=, POST /vfs/hydrate {path, opener?} (opener: the name of the app that opened it), POST /vfs/rename {from, to, noReplace?}, POST /vfs/delete {path,
 // onlyIfEmpty?, trash?} (onlyIfEmpty is rmdir, trash a Move to Trash), POST /vfs/truncate {path} (an online-only file
 // made an empty local one); the last three also take deadlineMs. Paths are paths of My files, UTF-8 as they are ('' is
 // the top); each answers { entries } or { ok: true }, or 400 { error, code }. The helper's notices of files open for
 // writing, POST /vfs/writing and /vfs/closed, and of writes refused for room, POST /vfs/refused, answer as driveNotice
-// says.
-async function driveRoute(req: Request, route: string, engine: DriveEngine): Promise<Response> {
+// says. Paths in the Shared with me folder (#629) go to its service: a hydrate there answers { ok: true, path }, the
+// cached file to open, and a rename, delete or truncate EROFS.
+async function driveRoute(req: Request, route: string, opts: ControlServerOptions, since: number): Promise<Response> {
+    const { engine } = opts;
     if (route === '/vfs/children') {
         if (req.method !== 'GET') return driveError(new Error('Method not allowed'), 405);
         const relPath = new URL(req.url).searchParams.get('path');
         if (relPath === null) return driveError(new Error('Missing path'));
         try {
-            return Response.json({ entries: engine.vfsChildren(relPath) });
+            if (relPath === '') return Response.json({ entries: topListing(opts, since) });
+            const shared = sharedPath(relPath, opts);
+            return Response.json({ entries: shared ? await shared.drive.children(shared.rel) : engine.vfsChildren(relPath) });
         } catch (err) {
             return driveError(err);
         }
@@ -188,14 +234,16 @@ async function driveRoute(req: Request, route: string, engine: DriveEngine): Pro
     const deadlineMs = typeof body.deadlineMs === 'number' ? body.deadlineMs : undefined;
     try {
         switch (route) {
-            case '/vfs/hydrate':
+            case '/vfs/hydrate': {
                 if (typeof body.path !== 'string') return driveError(new Error('Missing path'));
                 // Waits for the whole download: the helper gives up after its own limit (30 minutes). An opener that
                 // isn't a short name is no name: never blocked, never counted
-                await engine.hydrate(body.path, {
-                    opener: typeof body.opener === 'string' && body.opener.length > 0 && body.opener.length <= 64 ? body.opener : undefined,
-                });
+                const opener = typeof body.opener === 'string' && body.opener.length > 0 && body.opener.length <= 64 ? body.opener : undefined;
+                const shared = sharedPath(body.path, opts);
+                if (shared) return Response.json({ ok: true, path: (await shared.drive.hydrate(shared.rel, opener)).path });
+                await engine.hydrate(body.path, { opener });
                 break;
+            }
             case '/vfs/rename':
                 if (typeof body.from !== 'string' || typeof body.to !== 'string') {
                     return driveError(new Error('Missing from or to'));
@@ -203,6 +251,7 @@ async function driveRoute(req: Request, route: string, engine: DriveEngine): Pro
                 if (body.noReplace !== undefined && typeof body.noReplace !== 'boolean') {
                     return driveError(new Error('noReplace must be true or false'));
                 }
+                refuseShared(opts, body.from, body.to);
                 await engine.renameItem(body.from, body.to, { noReplace: body.noReplace === true, deadlineMs });
                 break;
             case '/vfs/delete':
@@ -213,6 +262,7 @@ async function driveRoute(req: Request, route: string, engine: DriveEngine): Pro
                 if (body.trash !== undefined && typeof body.trash !== 'boolean') {
                     return driveError(new Error('trash must be true or false'));
                 }
+                refuseShared(opts, body.path);
                 await engine.deleteItem(body.path, {
                     onlyIfEmpty: body.onlyIfEmpty === true,
                     trash: body.trash === true,
@@ -221,6 +271,7 @@ async function driveRoute(req: Request, route: string, engine: DriveEngine): Pro
                 break;
             case '/vfs/truncate':
                 if (typeof body.path !== 'string') return driveError(new Error('Missing path'));
+                refuseShared(opts, body.path);
                 await engine.truncateItem(body.path, { deadlineMs });
                 break;
         }
@@ -477,13 +528,15 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
     // (server.timeout(req, 0) doesn't lift that on a Unix socket); the clients give up by themselves. Bun's types offer
     // idleTimeout only with a port, but it applies to a Unix socket too.
     const noIdleTimeout: object = { idleTimeout: 0 };
+    // The Shared with me folder's time in the drive's top listing (#629)
+    const sharedSince = Date.now();
     const server = Bun.serve({
         unix: socketPath,
         ...noIdleTimeout,
         async fetch(req) {
             const url = new URL(req.url);
             if (DRIVE_ROUTES.includes(url.pathname)) {
-                return driveRoute(req, url.pathname, engine);
+                return driveRoute(req, url.pathname, opts, sharedSince);
             }
             if (FM_ROUTES.includes(url.pathname)) {
                 return fileManagerRoute(req, url, opts.fileManager);
