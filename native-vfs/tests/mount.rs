@@ -2142,7 +2142,10 @@ fn watchers_of_the_shared_folder_hear_a_new_share_and_nothing_can_be_made_there(
 
     let mut watch = Inotify::new();
     watch.watch(&dir);
-    h.daemon().set_children("Shared with me", vec![shared(folder("Team")), shared(file("a.txt", 3))]);
+    h.daemon().set_children(
+        "Shared with me",
+        vec![shared(folder("Team")), shared(file("a.txt", 3)), shared(placeholder("Notes.protondoc", "doc", "{}"))],
+    );
     let root = h.mountpoint.display().to_string();
     h.daemon().send_event(json!({
         "type": "changed",
@@ -2162,6 +2165,13 @@ fn watchers_of_the_shared_folder_hear_a_new_share_and_nothing_can_be_made_there(
     assert_eq!(refused(std::fs::create_dir(dir.join("new"))), Some(libc::EROFS));
     assert_eq!(refused(std::fs::write(dir.join("new.txt"), b"x")), Some(libc::EROFS));
     assert_eq!(refused(std::fs::create_dir(dir.join("Team/new"))), Some(libc::EROFS));
+    // Links and deletes too, a Doc's included (#633)
+    assert_eq!(refused(std::os::unix::fs::symlink("a.txt", dir.join("link"))), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::hard_link(dir.join("a.txt"), dir.join("hard"))), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::hard_link(dir.join("a.txt"), h.mountpoint.join("hard"))), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::remove_file(dir.join("Notes.protondoc"))), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::remove_file(dir.join("a.txt"))), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::remove_dir(dir.join("Team"))), Some(libc::EROFS));
     assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
 }
 

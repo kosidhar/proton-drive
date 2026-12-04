@@ -9582,7 +9582,7 @@ function normalizeDrivePath(relPath: string): string {
 }
 
 // A drive path of an item of My files, or null for the top or a path that isn't one (see normalizeDrivePath)
-function drivePathOrNull(relPath: string): string | null {
+export function drivePathOrNull(relPath: string): string | null {
     try {
         return normalizeDrivePath(relPath) || null;
     } catch {

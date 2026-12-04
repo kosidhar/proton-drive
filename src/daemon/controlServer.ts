@@ -7,6 +7,7 @@ import { DriveOpError, type VfsEntry } from '../sync/driveOps';
 import {
     type AvailabilityAction,
     ConflictRefusedError,
+    drivePathOrNull,
     FILES_MISSING_ACTIONS,
     type FilesMissingAction,
     FilesMissingRefused,
@@ -181,8 +182,10 @@ function sharedRouting(opts: ControlServerOptions, topNames?: string[]): { drive
 
 // A drive path's place in the Shared with me folder ('' for the folder itself), or null for a path of My files. Only a
 // path that could start with the folder's name asks where the folder is
-function sharedPath(rel: string, opts: ControlServerOptions): { drive: SharedDrive; rel: string } | null {
-    if (!rel.startsWith(SHARED_ROOT_NAME)) return null;
+function sharedPath(path: string, opts: ControlServerOptions): { drive: SharedDrive; rel: string } | null {
+    // Read as the engine reads it, so extra slashes can't get a change past the refusal (#633)
+    const rel = drivePathOrNull(path);
+    if (rel === null || !rel.startsWith(SHARED_ROOT_NAME)) return null;
     const routing = sharedRouting(opts);
     if (!routing) return null;
     if (rel === routing.root) return { drive: routing.drive, rel: '' };
