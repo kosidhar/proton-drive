@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NodeType } from '@protontech/drive-sdk';
 
-import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, withDrivePaths, type SharedDriveDeps } from '../src/daemon/sharedDrive';
 import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 
@@ -130,6 +130,11 @@ describe('the Shared with me folder: names and listings (#629)', () => {
         const { drive } = makeDrive({}, proton);
         const entries = await drive.children('');
         expect(entries.find((e) => e.name === 'Report (2).pdf')?.size).toBe(7);
+    });
+
+    test("each top item's name in the folder, by uid: numbered as listed, bad names left out (#636)", async () => {
+        const { drive } = makeDrive();
+        expect(await drive.topNames()).toEqual(new Map([['a', 'Report.pdf'], ['b', 'Report (1).pdf'], ['team', 'Team']]));
     });
 
     test('a folder lists its children, files with size and time, every entry marked shared', async () => {
@@ -453,6 +458,27 @@ describe('the Shared with me folder: opening files (#629)', () => {
         await drive.sweep();
         expect(existsSync(cacheDir)).toBe(false);
     });
+});
+
+test("the page's items gain their path in the drive while the folder is there, and the page loads without (#636)", async () => {
+    const item = (uid: string) => ({ uid, name: uid, kind: 'file', sharedBy: null, sharedByVerified: false, sharedAt: null, role: 'viewer', canLeave: true }) as any;
+    const page = { list: async () => ({ invitations: [], items: [item('a'), item('x')] }) } as unknown as SharedWithMeService;
+    const listed = async (paths: () => Promise<Map<string, string> | null>) => (await withDrivePaths(page, paths).list()).items;
+    expect(await listed(async () => new Map([['a', 'Shared with me/a']]))).toEqual([{ ...item('a'), drivePath: 'Shared with me/a' }, item('x')]);
+    expect(await listed(async () => null)).toEqual([item('a'), item('x')]);
+    expect(
+        await listed(async () => {
+            throw new Error('offline');
+        }),
+    ).toEqual([item('a'), item('x')]);
+});
+
+test('a slow look-up of the paths never holds the page past a short grace (#636)', async () => {
+    const page = { list: async () => ({ invitations: [], items: [{ uid: 'a' }] }) } as unknown as SharedWithMeService;
+    const started = Date.now();
+    const listing = await withDrivePaths(page, () => new Promise(() => {}), 20).list();
+    expect(listing.items).toEqual([{ uid: 'a' }] as never);
+    expect(Date.now() - started).toBeLessThan(500);
 });
 
 test("the page's Accept, Decline and Leave refresh the folder once they succeed, and only then (#629)", async () => {

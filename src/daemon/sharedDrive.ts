@@ -58,6 +58,29 @@ export function refreshingShared(page: SharedWithMeService, refresh: () => void)
     return { ...page, accept: then(page.accept), decline: then(page.decline), leave: then(page.leave) };
 }
 
+// The page's items with their paths in the drive, by uid, when `paths` knows them: null while the folder isn't there
+// (the drive not mounted, the folder hidden). Asked while the page lists, and waited for only `graceMs` after it: a
+// failure or a slow answer leaves the paths out, never holding the page (#636)
+export function withDrivePaths(
+    page: SharedWithMeService,
+    paths: () => Promise<Map<string, string> | null>,
+    graceMs = 1000,
+): SharedWithMeService {
+    return {
+        ...page,
+        async list(signal) {
+            const known = paths().catch(() => null);
+            const listing = await page.list(signal);
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), graceMs)));
+            const at = await Promise.race([known, late]);
+            clearTimeout(timer);
+            if (!at) return listing;
+            return { ...listing, items: listing.items.map((item) => (at.has(item.uid) ? { ...item, drivePath: at.get(item.uid) } : item)) };
+        },
+    };
+}
+
 export interface SharedEntry extends VfsEntry {
     shared: true;
 }
@@ -90,6 +113,8 @@ export interface SharedDrive {
     clearCache(): Promise<void>;
     // Removes cached files not opened for 30 days, and temps a stopped download left
     sweep(): Promise<void>;
+    // Each top item's name in the folder, by node uid (#636)
+    topNames(): Promise<Map<string, string>>;
 }
 
 interface Item {
@@ -337,6 +362,11 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             fetching.clear();
             listings.clear();
             await rm(deps.cacheDir, { recursive: true, force: true });
+        },
+
+        async topNames() {
+            const items = await itemsOf(TOP, false);
+            return new Map([...items.values()].map((i) => [i.node.uid, i.entry.name]));
         },
 
         // Temps go only while nothing downloads: a download's own temp, and the one its download writes first, are
