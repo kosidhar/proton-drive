@@ -473,6 +473,14 @@ test("the page's items gain their path in the drive while the folder is there, a
     ).toEqual([item('a'), item('x')]);
 });
 
+test('a slow look-up of the paths never holds the page past a short grace (#636)', async () => {
+    const page = { list: async () => ({ invitations: [], items: [{ uid: 'a' }] }) } as unknown as SharedWithMeService;
+    const started = Date.now();
+    const listing = await withDrivePaths(page, () => new Promise(() => {}), 20).list();
+    expect(listing.items).toEqual([{ uid: 'a' }] as never);
+    expect(Date.now() - started).toBeLessThan(500);
+});
+
 test("the page's Accept, Decline and Leave refresh the folder once they succeed, and only then (#629)", async () => {
     let refreshed = 0;
     const page = {

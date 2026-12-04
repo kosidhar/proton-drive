@@ -59,14 +59,22 @@ export function refreshingShared(page: SharedWithMeService, refresh: () => void)
 }
 
 // The page's items with their paths in the drive, by uid, when `paths` knows them: null while the folder isn't there
-// (the drive not mounted, the folder hidden). Asked while the page lists; a failure leaves the paths out (#636)
-export function withDrivePaths(page: SharedWithMeService, paths: () => Promise<Map<string, string> | null>): SharedWithMeService {
+// (the drive not mounted, the folder hidden). Asked while the page lists, and waited for only `graceMs` after it: a
+// failure or a slow answer leaves the paths out, never holding the page (#636)
+export function withDrivePaths(
+    page: SharedWithMeService,
+    paths: () => Promise<Map<string, string> | null>,
+    graceMs = 1000,
+): SharedWithMeService {
     return {
         ...page,
         async list(signal) {
             const known = paths().catch(() => null);
             const listing = await page.list(signal);
-            const at = await known;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), graceMs)));
+            const at = await Promise.race([known, late]);
+            clearTimeout(timer);
             if (!at) return listing;
             return { ...listing, items: listing.items.map((item) => (at.has(item.uid) ? { ...item, drivePath: at.get(item.uid) } : item)) };
         },
