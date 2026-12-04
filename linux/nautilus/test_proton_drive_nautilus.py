@@ -103,7 +103,7 @@ class Wrapper:
 class Harness:
     """A ProtonDriveFiles whose worker runs are held until the test lets them go, with a fake daemon."""
 
-    def __init__(self, answers=None, root=ROOT):
+    def __init__(self, answers=None, root=ROOT, icons=None):
         self.answers = answers or {}
         self.requests = []
         self.runs = []
@@ -120,6 +120,7 @@ class Harness:
             later=lambda fn, seconds: self.scheduled.append((fn, seconds)),
             copy=lambda text: self.copied.append(text),
             lookup=HELD.get,
+            folder_icons=FakeIcons({} if icons is None else icons),
         )
         if root:
             self.files.set_root(root)
@@ -468,6 +469,53 @@ class GilPumpTest(unittest.TestCase):
             pump.give()
         thread.join(5)
         self.assertTrue(done.is_set())
+
+
+class FakeIcons:
+    """The custom folder icons Files shows (GNOME's metadata), by path."""
+
+    def __init__(self, icons):
+        self.icons = icons
+
+    def get(self, path):
+        return self.icons.get(path)
+
+    def set(self, path, name):
+        if name is None:
+            self.icons.pop(path, None)
+        else:
+            self.icons[path] = name
+
+
+class SharedFolderIconTest(unittest.TestCase):
+    # #651: the drive's Shared with me folder looks like the home folder's Public folder
+    def states(self, shared):
+        pinned = {"availability": "pinned", "transfer": None}
+        top = {"self": None, "children": {"Shared with me (1)": None, "Old": pinned, "Mine": pinned, "Shared with me": pinned}}
+        if shared:
+            top["sharedFolder"] = shared
+        return {states_query(ROOT): top, states_query(f"{ROOT}/Mine"): {"self": pinned, "children": {"x": pinned}}}
+
+    def show(self, h, *paths):
+        for path in paths:
+            h.files.file_info(FakeFile(path))
+        h.release()
+
+    def test_the_shared_folder_gets_the_public_folder_icon_and_no_other_keeps_it(self):
+        icons = {f"{ROOT}/Old": "folder-publicshare", f"{ROOT}/Mine": "folder-music", f"{ROOT}/Mine/x": "folder-publicshare"}
+        h = Harness(self.states("Shared with me (1)"), icons=icons)
+        self.show(h, *(f"{ROOT}/{n}" for n in ("Shared with me (1)", "Old", "Mine", "Shared with me")), f"{ROOT}/Mine/x")
+        self.assertEqual(icons, {
+            f"{ROOT}/Shared with me (1)": "folder-publicshare",  # the shared folder, numbered
+            f"{ROOT}/Mine": "folder-music",  # the user's own icon stays
+            f"{ROOT}/Mine/x": "folder-publicshare",  # below the top: never touched
+        })
+
+    def test_with_the_folder_hidden_nothing_keeps_its_icon(self):
+        icons = {f"{ROOT}/Shared with me": "folder-publicshare"}
+        h = Harness(self.states(None), icons=icons)
+        self.show(h, f"{ROOT}/Shared with me", f"{ROOT}/Mine")
+        self.assertEqual(icons, {})
 
 
 class MenuTest(unittest.TestCase):

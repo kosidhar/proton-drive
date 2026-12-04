@@ -209,7 +209,7 @@ function withSharedStates(source: FileManagerSource, opts: ControlServerOptions)
             const states = source.states(rel);
             // At the top, the folder itself: no icon, and none of the drive's actions (#648)
             const routing = rel === '' && states ? sharedRouting(opts) : null;
-            return routing && states ? { ...states, children: { ...states.children, [routing.root]: null } } : states;
+            return routing && states ? { ...states, sharedFolder: routing.root, children: { ...states.children, [routing.root]: null } } : states;
         },
     };
 }

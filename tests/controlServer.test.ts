@@ -1078,7 +1078,9 @@ describe('the Shared with me folder in the drive (#629)', () => {
     test('at the top, the folder has no status icon and no actions in Files (#648)', async () => {
         const { socketPath } = await startWith();
         const res = await call(socketPath, `/fm/states?path=${encodeURIComponent('/home/u/ProtonDrive')}`);
-        expect(((await res.json()) as { children: Record<string, unknown> }).children).toEqual({ 'Shared with me': null });
+        const top = (await res.json()) as { children: Record<string, unknown>; sharedFolder?: string };
+        expect(top.children).toEqual({ 'Shared with me': null });
+        expect(top.sharedFolder).toBe('Shared with me'); // Files shows it with the Public folder's icon (#651)
     });
 
     test('a path written with extra slashes is refused EROFS too, and the engine is never asked (#633)', async () => {
