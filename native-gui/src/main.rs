@@ -477,8 +477,8 @@ struct VfsStatus {
     /// virtual or plain
     mode: String,
     mounted: bool,
-    /// ejected, crashed, fuse-unavailable, switched-off, starting, mount-point-busy, different-disk, moving,
-    /// move-failed, or none
+    /// ejected, crashed, helper-outdated, fuse-unavailable, switched-off, starting, mount-point-busy, different-disk,
+    /// moving, move-failed, or none
     reason: Option<String>,
     /// Why the move stopped, with move-failed
     error: Option<String>,
@@ -512,6 +512,7 @@ fn drive_status_line(v: &VfsStatus, sync_dir: &str) -> String {
     match v.reason.as_deref() {
         Some("ejected") => "Virtual drive: ejected".into(),
         Some("crashed") => "Virtual drive: stopped after repeated crashes".into(),
+        Some("helper-outdated") => "Virtual drive: protondrive-vfs is older than this app and has to be updated".into(),
         Some("fuse-unavailable") => "Plain folder: FUSE isn't available on this system".into(),
         Some("switched-off") => "Plain folder: virtual drive switched off".into(),
         Some("starting") => "Virtual drive: starting…".into(),
@@ -547,6 +548,9 @@ fn files_safe_hint(v: &VfsStatus) -> Option<&'static str> {
     match v.reason.as_deref() {
         Some("crashed" | "mount-point-busy") => {
             Some("Your files are safe. To see them, click Mount again, or switch the virtual drive off.")
+        }
+        Some("helper-outdated") => {
+            Some("Your files are safe. To see them, update Proton Drive, or switch the virtual drive off.")
         }
         Some("move-failed") if v.drive_move.as_ref().is_some_and(|m| !m.actions.is_empty()) => {
             Some("Your files are safe. To see them, carry on with the move or move the files back below.")
@@ -9068,6 +9072,10 @@ mod tests {
         assert_eq!(line(vfs("virtual", false, Some("fuse-unavailable"))), "Plain folder: FUSE isn't available on this system");
         assert_eq!(line(vfs("plain", false, Some("switched-off"))), "Plain folder: virtual drive switched off");
         assert_eq!(line(vfs("virtual", false, Some("crashed"))), "Virtual drive: stopped after repeated crashes");
+        assert_eq!(
+            line(vfs("virtual", false, Some("helper-outdated"))),
+            "Virtual drive: protondrive-vfs is older than this app and has to be updated"
+        );
         assert_eq!(line(vfs("virtual", false, Some("starting"))), "Virtual drive: starting…");
         assert_eq!(line(vfs("virtual", false, Some("mount-point-busy"))), "Virtual drive: couldn't mount, the folder is busy");
         assert_eq!(
@@ -9128,6 +9136,10 @@ mod tests {
         let mount_hint = Some("Your files are safe. To see them, click Mount again, or switch the virtual drive off.");
         assert_eq!(files_safe_hint(&vfs("virtual", false, Some("crashed"))), mount_hint);
         assert_eq!(files_safe_hint(&vfs("virtual", false, Some("mount-point-busy"))), mount_hint);
+        assert_eq!(
+            files_safe_hint(&vfs("virtual", false, Some("helper-outdated"))),
+            Some("Your files are safe. To see them, update Proton Drive, or switch the virtual drive off.")
+        );
         let failed = |mv: Option<DriveMove>| VfsStatus { drive_move: mv, ..vfs("plain", false, Some("move-failed")) };
         assert_eq!(
             files_safe_hint(&failed(Some(drive_move("layout", None, &["finish", "move-back"])))),

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
+    appendFileSync,
     chmodSync,
     existsSync,
     lstatSync,
@@ -725,6 +726,30 @@ describe('VfsSupervisor: the helper session', () => {
         h.crash(2);
         await until(() => h.spawns.length === 2);
         expect(h.runs).toEqual([]); // nothing was mounted, so nothing to unmount
+    });
+
+    // An older helper (a mixed install) exits at the argument it doesn't know, and every restart would do the same (#634)
+    const tooOld = 'protondrive-vfs: unknown argument "--shared-cache"\nusage: protondrive-vfs --mountpoint <dir> --backing <dir> --socket <path>\n';
+
+    test('a helper too old for --shared-cache is said to be, and not restarted (#634)', async () => {
+        const h = harness({ helperMounts: false });
+        await h.supervisor.start();
+        appendFileSync(h.logPath, tooOld);
+        h.crash(1);
+        await until(() => h.supervisor.status().reason === 'helper-outdated');
+        expect(h.supervisor.status()).toEqual({ mode: 'virtual', mounted: false, reason: 'helper-outdated' });
+        await Bun.sleep(50);
+        expect(h.spawns).toHaveLength(1);
+        expect(h.logs).toContainEqual(expect.stringMatching(/^error protondrive-vfs is older than this app.*update/));
+    });
+
+    test("an older run's words in the helper's log are not taken for this one's (#634)", async () => {
+        const h = harness({ helperMounts: false });
+        appendFileSync(h.logPath, tooOld);
+        await h.supervisor.start();
+        h.crash(1);
+        await until(() => h.spawns.length === 2);
+        expect(h.supervisor.status().reason).not.toBe('helper-outdated');
     });
 
     test('three restarts that crash again within the window end in crashed, with no more restarts', async () => {

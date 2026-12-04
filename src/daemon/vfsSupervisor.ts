@@ -4,9 +4,11 @@ import {
     closeSync,
     constants,
     fchmodSync,
+    fstatSync,
     mkdirSync,
     openSync,
     readdirSync,
+    readSync,
     renameSync,
     rmSync,
     statSync,
@@ -31,9 +33,11 @@ export { mountsAt } from '../sync/mountPoint';
 
 // different-disk: the sync folder is on another disk than the backing store, so its files can't move there by renames;
 // moving: files are moving between the sync folder and the backing store; move-failed: that move stopped (see error)
+// helper-outdated: the helper is older than the daemon and refused an argument it needs (a mixed install, #634)
 export type VfsReason =
     | 'ejected'
     | 'crashed'
+    | 'helper-outdated'
     | 'fuse-unavailable'
     | 'switched-off'
     | 'starting'
@@ -252,6 +256,8 @@ export class VfsSupervisor {
     private readonly logger: Logger;
 
     private proc: HelperProcess | null = null;
+    // Where the helper log stood when the running helper started: what it said is after that
+    private helperLogFrom = 0;
     private state: { mounted: boolean; reason: VfsReason } = { mounted: false, reason: 'starting' };
     private crashTimes: number[] = [];
     private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -493,6 +499,7 @@ export class VfsSupervisor {
         try {
             fchmodSync(fd, 0o600); // it names the user's files, and may predate this mode
             writeSync(fd, `--- ${new Date().toISOString()} starting protondrive-vfs on ${mountpoint}\n`);
+            this.helperLogFrom = fstatSync(fd).size;
             // The Shared with me folder's opened files are downloaded there, and the helper opens none from elsewhere (#629)
             const sharedCache = path.join(appDir, 'shared-cache');
             return this.spawn([helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache], {
@@ -553,8 +560,31 @@ export class VfsSupervisor {
         this.restoreReadOnly();
         if (ejected) {
             this.state = { mounted: false, reason: 'ejected' };
+        } else if (this.helperTooOld()) {
+            // Every restart would stop the same way
+            this.logger.error(
+                `protondrive-vfs is older than this app and has to be updated: it doesn't know --shared-cache. The drive stays unmounted until it is`,
+            );
+            this.state = { mounted: false, reason: 'helper-outdated' };
         } else {
             this.scheduleRestart();
+        }
+    }
+
+    // Whether the helper that stopped refused --shared-cache (#629), which only an older one does: by its own words in
+    // the log since it started
+    private helperTooOld(): boolean {
+        try {
+            const fd = openSync(this.opts.logPath, 'r');
+            try {
+                const said = Buffer.alloc(65_536);
+                const n = readSync(fd, said, 0, said.length, this.helperLogFrom);
+                return said.subarray(0, n).toString('utf8').includes('unknown argument "--shared-cache"');
+            } finally {
+                closeSync(fd);
+            }
+        } catch {
+            return false;
         }
     }
 
