@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { NodeType } from '@protontech/drive-sdk';
 
-import { cacheFileName, createSharedDrive, refreshingShared, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
 import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 
@@ -270,12 +270,14 @@ function withCache(over: Partial<SharedDriveDeps> = {}) {
     const cacheDir = join(root, 'shared-cache');
     const backing = join(root, 'backing');
     mkdirSync(backing);
-    const counter = { fetches: 0, fail: false };
+    const counter = { fetches: 0, fail: false, gate: null as Promise<void> | null };
     const made = makeDrive({
         cacheDir,
         fetchFile: async (_node, toPath) => {
             counter.fetches++;
             await Bun.sleep(2);
+            if (counter.gate) await counter.gate;
+            await mkdir(dirname(toPath), { recursive: true }); // as downloadDriveNodeToLocal does
             await writeFile(toPath, 'hello world\n', { flag: 'wx' });
             if (counter.fail) throw new Error('connection lost');
         },
@@ -395,6 +397,42 @@ describe('the Shared with me folder: opening files (#629)', () => {
         await drive.sweep();
         expect(existsSync(path)).toBe(true);
         expect(readdirSync(cacheDir)).toHaveLength(1);
+    });
+
+    test('a listing that lands after an account change is never kept, not even as the fallback (#630)', async () => {
+        const { drive, proton } = makeDrive();
+        const release = slow(proton);
+        const old = drive.children('');
+        for (let i = 0; i < 100 && proton.calls.top < 1; i++) await Promise.resolve();
+        await drive.clearCache();
+        release();
+        await old;
+        proton.state.fail = true;
+        await expect(drive.children('')).rejects.toMatchObject({ code: 'EIO' });
+    });
+
+    test('a download that ends after an account change leaves no file and no cache folder (#630)', async () => {
+        const { drive, cacheDir, counter } = withCache();
+        let open = () => {};
+        counter.gate = new Promise<void>((resolve) => (open = resolve));
+        const opening = drive.hydrate('Team/Plans/q1.txt');
+        opening.catch(() => {});
+        for (let i = 0; i < 50 && counter.fetches < 1; i++) await Bun.sleep(1);
+        await drive.clearCache();
+        open();
+        await expect(opening).rejects.toMatchObject({ code: 'EIO' });
+        expect(existsSync(cacheDir)).toBe(false);
+    });
+
+    test('the CLI empties the cache folder at sign-in and sign-out, missing or not (#630)', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'shared-forget-'));
+        dirs.push(root);
+        expect(sharedCacheDir(root)).toBe(join(root, 'shared-cache'));
+        mkdirSync(sharedCacheDir(root));
+        writeFileSync(join(sharedCacheDir(root), 'x'), 'x');
+        await forgetSharedCache(root);
+        expect(existsSync(sharedCacheDir(root))).toBe(false);
+        await forgetSharedCache(root);
     });
 
     test('a sweep with no cache folder does nothing', async () => {

@@ -31,6 +31,7 @@ import type { AvailabilityAction } from '../sync/syncEngine';
 import { controlSocketDirProblem, daemonRunning, MOVING_FILES_MESSAGE, pendingMoveMarker, syncPassError } from './daemonProbe';
 import { defaultControlSocketPath } from '../daemon/controlServer';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
+import { forgetSharedCache } from '../daemon/sharedDrive';
 import { backingDirFor } from '../sync/driveMode';
 import { formatBytes, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
@@ -409,6 +410,8 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                     console.log('Complete sign-in in your browser. Waiting for authentication...');
                     console.log(`If the browser did not open, visit:\n${signInUrl}`);
                 });
+                // Maybe another account: what was shared with the one before leaves this computer (#630)
+                await forgetSharedCache(runtime.config.appDir);
                 const saved = runtime.credentials.sessionLocation();
                 console.log(
                     saved?.storage === 'file'
@@ -421,6 +424,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
             if (sub === 'logout') {
                 await runtime.auth.logout();
                 await runtime.clearCaches();
+                await forgetSharedCache(runtime.config.appDir);
                 console.log('Signed out and cleared local caches.');
                 return;
             }

@@ -31,7 +31,7 @@ import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
-import { createSharedDrive, refreshingShared, sharedRootName } from './sharedDrive';
+import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName } from './sharedDrive';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
@@ -167,7 +167,7 @@ export async function startSyncDaemon(options: {
     const sharedDrive = createSharedDrive({
         sdk: runtime.sdk,
         now: Date.now,
-        cacheDir: path.join(appDir, 'shared-cache'),
+        cacheDir: sharedCacheDir(appDir),
         fetchFile: fetchSharedFile,
         freeBytes,
         blockedApps: () => stateDb.getSettings().blockedApps,
@@ -337,6 +337,8 @@ export async function startSyncDaemon(options: {
                 // Signed in, maybe to another account than the engine knew: what it knew of the last one (its root, that
                 // it was checked) goes before anything runs under this session, and start() checks it afresh (#35)
                 await engine.stop();
+                // What was shared with the account before goes too, listings and files (#630)
+                await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
                 await runtime.eventsManager.startSubscriptions();
                 stateDb.logActivity({
                     action: 'auth',

@@ -24,6 +24,7 @@ import { makeUserFolder } from '../sync/layoutMigration';
 import { mergeInto } from '../sync/localMerge';
 import { localPathIn } from '../sync/localPath';
 import { canonicalPath, mountsAt, mountsUnder, pathsOverlap, readMountInfo } from '../sync/mountPoint';
+import { sharedCacheDir } from './sharedDrive';
 
 export { mountsAt } from '../sync/mountPoint';
 
@@ -501,7 +502,7 @@ export class VfsSupervisor {
             writeSync(fd, `--- ${new Date().toISOString()} starting protondrive-vfs on ${mountpoint}\n`);
             this.helperLogFrom = fstatSync(fd).size;
             // The Shared with me folder's opened files are downloaded there, and the helper opens none from elsewhere (#629)
-            const sharedCache = path.join(appDir, 'shared-cache');
+            const sharedCache = sharedCacheDir(appDir);
             return this.spawn([helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache], {
                 stdin: 'ignore',
                 stdout: fd,
