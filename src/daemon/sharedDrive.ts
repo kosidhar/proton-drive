@@ -92,6 +92,8 @@ interface Listing {
     items: Map<string, Item>;
     // Dropped by invalidate (a share accepted or left): the next ask waits for Proton
     invalid: boolean;
+    // Which fetch made it: one that began later always wins, whichever ends first (#631)
+    seq: number;
 }
 
 const TOP = 'top';
@@ -161,6 +163,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     const fetching = new Map<string, Promise<Map<string, Item>>>();
     // Bumped by invalidate: a fetch that began before it is kept only as a fallback, never as fresh
     let generation = 0;
+    let fetches = 0;
     // The downloads under way, by cache file name
     const downloading = new Map<string, Promise<{ path: string }>>();
 
@@ -174,9 +177,12 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         const running = fetching.get(uid);
         if (running) return running;
         const started = generation;
+        const seq = ++fetches;
         const pending = fetchItems(uid)
             .then((items) => {
-                listings.set(uid, { at: deps.now(), items, invalid: started !== generation });
+                const kept = listings.get(uid);
+                if (kept && kept.seq > seq) return kept.items;
+                listings.set(uid, { at: deps.now(), items, invalid: started !== generation, seq });
                 return items;
             })
             .catch((e: unknown) => {
