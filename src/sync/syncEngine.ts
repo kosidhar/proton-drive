@@ -5830,6 +5830,15 @@ export class ProtonDriveSyncEngine {
         return run;
     }
 
+    // A download began for this app, in My files or the drive's Shared with me folder: one app downloading many files in a
+    // minute is noticed (#632)
+    countDownload(opener: string | undefined): void {
+        const count = this.downloadWatch.record(opener);
+        if (count !== null && opener !== undefined) {
+            this.noticeMassDownload(opener, count);
+        }
+    }
+
     // One app downloaded many files in the last minute: the user is told, and can block it from the notification. Without
     // buttons (an old notify-send), the notification says where to block it instead.
     private noticeMassDownload(app: string, count: number): void {
@@ -5877,10 +5886,7 @@ export class ProtonDriveSyncEngine {
         let slowNotice: ReturnType<typeof setTimeout> | undefined;
         const downloadStarted = () => {
             if (slowNotice === undefined) {
-                const count = this.downloadWatch.record(opener);
-                if (count !== null && opener !== undefined) {
-                    this.noticeMassDownload(opener, count);
-                }
+                this.countDownload(opener);
             }
             slowNotice ??= setTimeout(() => {
                 sendDesktopNotification({

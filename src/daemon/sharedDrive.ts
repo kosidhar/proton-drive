@@ -70,6 +70,8 @@ export interface SharedDriveDeps {
     // Downloads the file to toPath, a path nothing is at
     fetchFile(node: NodeEntity, toPath: string): Promise<void>;
     freeBytes(dir: string): Promise<number>;
+    // A download began, for this app if known: it counts toward the notice that an app downloads many files (#632)
+    downloadStarted: (opener: string | undefined) => void;
     // The apps the user blocked from downloading files by opening them (Settings)
     blockedApps(): string[];
     // Through redactingLogger: no addresses
@@ -245,7 +247,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         return item;
     }
 
-    async function download(node: NodeEntity, revisionUid: string, size: number): Promise<{ path: string }> {
+    async function download(node: NodeEntity, revisionUid: string, size: number, opener: string | undefined): Promise<{ path: string }> {
         const { cacheDir } = deps;
         const name = cacheFileName(node.uid, revisionUid);
         const target = path.join(cacheDir, name);
@@ -275,6 +277,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             throw new DriveOpError('ENOSPC', "Not enough room on this computer's disk");
         }
         const temp = path.join(cacheDir, `${CACHE_TEMP_PREFIX}${randomUUID()}`);
+        deps.downloadStarted(opener);
         try {
             await deps.fetchFile(node, temp);
             await rename(temp, target);
@@ -314,7 +317,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             const name = cacheFileName(item.node.uid, revision.uid);
             const running = downloading.get(name);
             if (running) return running;
-            const pending: Promise<{ path: string }> = download(item.node, revision.uid, item.entry.size).finally(() => {
+            const pending: Promise<{ path: string }> = download(item.node, revision.uid, item.entry.size, opener).finally(() => {
                 if (downloading.get(name) === pending) downloading.delete(name);
             });
             downloading.set(name, pending);

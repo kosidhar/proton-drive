@@ -171,6 +171,7 @@ export async function startSyncDaemon(options: {
         fetchFile: fetchSharedFile,
         freeBytes,
         blockedApps: () => stateDb.getSettings().blockedApps,
+        downloadStarted: (opener) => engine.countDownload(opener),
         logger: redactingLogger(runtime.logger),
     });
     // The names at the top of the backing store: one only here keeps its name against the folder too

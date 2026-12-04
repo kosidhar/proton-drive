@@ -90,6 +90,7 @@ function makeDrive(over: Partial<SharedDriveDeps> = {}, proton = fakeProton()) {
         },
         freeBytes: async () => Number.MAX_SAFE_INTEGER,
         blockedApps: () => [],
+        downloadStarted: () => {},
         logger: quiet,
         ...over,
     });
@@ -345,6 +346,18 @@ describe('the Shared with me folder: opening files (#629)', () => {
         await expect(drive.hydrate('Team/Plans/q1.txt', 'blocked-app')).rejects.toMatchObject({ code: 'EACCES' });
         await expect(drive.hydrate('Team/Plans/nope.txt')).rejects.toMatchObject({ code: 'ENOENT' });
         expect(counter.fetches).toBe(0);
+    });
+
+    test("each download, not a cache hit or a refusal, counts toward the app's mass-download notice (#632)", async () => {
+        const started: Array<string | undefined> = [];
+        const { drive, proton } = withCache({ downloadStarted: (opener) => started.push(opener), blockedApps: () => ['tracker'] });
+        await Promise.all([drive.hydrate('Team/Plans/q1.txt', 'rg'), drive.hydrate('Team/Plans/q1.txt', 'rg')]);
+        await drive.hydrate('Team/Plans/q1.txt', 'rg'); // cached
+        await expect(drive.hydrate('Team/Plans/q1.txt', 'tracker')).rejects.toMatchObject({ code: 'EACCES' });
+        proton.children.plans[0].activeRevision = { uid: 'rev-2', claimedSize: 12, claimedModificationTime: T };
+        drive.invalidate();
+        await drive.hydrate('Team/Plans/q1.txt');
+        expect(started).toEqual(['rg', undefined]);
     });
 
     test('a download that would leave less than LOCAL_RESERVE_BYTES free is refused', async () => {
