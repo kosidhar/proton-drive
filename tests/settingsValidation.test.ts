@@ -25,7 +25,9 @@ function setup() {
     cleanups.push(() => stateDb.close());
     stateDb.updateSettings({ syncDir: path.join(dir, 'ProtonDrive'), notificationsEnabled: true, conflictStrategy: 'keep-both' });
     let reconciles = 0;
+    const sharedInDrive: boolean[] = [];
     const deps = {
+        onSharedInDriveChanged: (on: boolean) => void sharedInDrive.push(on),
         stateDb,
         drive: {
             relocate: async (to: string) => to,
@@ -47,6 +49,7 @@ function setup() {
         dir,
         stateDb,
         reconciles: () => reconciles,
+        sharedInDrive,
         before: stateDb.getSettings(),
         // POST /drive/settings on the control socket: the only way to write settings
         save: async (body: unknown, raw?: string) => {
@@ -301,6 +304,30 @@ describe('a bad stored setting is not used, and not overwritten (#34)', () => {
         for (const key of ['syncDir', 'conflictStrategy', 'notificationsEnabled', 'reconcileIntervalSec', 'ignorePatterns']) {
             expect([key, stateDb.getMeta(key)]).toEqual([key, null]);
         }
+    });
+});
+
+describe('sharedInDrive: the drive shows Shared with me (#638)', () => {
+    test('it is on unless turned off, is saved, and must be true or false', async () => {
+        const s = setup();
+        expect(s.stateDb.getSettings().sharedInDrive).toBe(true);
+        expect((await s.save({ sharedInDrive: false })).status).toBe(200);
+        expect(s.stateDb.getSettings().sharedInDrive).toBe(false);
+        const bad = await s.save({ sharedInDrive: 'no' });
+        expect(bad.status).toBe(400);
+        expect(bad.json.error).toBe('sharedInDrive must be true or false');
+        expect(s.stateDb.getSettings().sharedInDrive).toBe(false);
+    });
+
+    test('a change is passed on once; a save that leaves it as it was passes nothing', async () => {
+        const s = setup();
+        await s.save({ sharedInDrive: true });
+        await s.save({ notificationsEnabled: false });
+        expect(s.sharedInDrive).toEqual([]);
+        await s.save({ sharedInDrive: false });
+        await s.save({ sharedInDrive: false });
+        await s.save({ sharedInDrive: true });
+        expect(s.sharedInDrive).toEqual([false, true]);
     });
 });
 

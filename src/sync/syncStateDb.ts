@@ -122,6 +122,8 @@ export interface SyncSettings {
     ignorePatterns: string[];
     // Apps (by process name) that may not download online-only files from the virtual drive
     blockedApps: string[];
+    // The virtual drive shows the Shared with me folder, on unless turned off (#638)
+    sharedInDrive: boolean;
 }
 
 export { BUILTIN_IGNORE_PATTERNS };
@@ -370,6 +372,7 @@ export class SyncStateDatabase {
             pausedUntil: storedTime(map.get('pausedUntil')),
             ignorePatterns,
             blockedApps: this.storedBlockedApps(map.get('blockedApps')),
+            sharedInDrive: map.has('sharedInDrive') ? map.get('sharedInDrive') === 'true' : true,
         };
     }
 
@@ -396,6 +399,7 @@ export class SyncStateDatabase {
         }
         store('ignorePatterns', JSON.stringify(next.ignorePatterns));
         store('blockedApps', JSON.stringify(next.blockedApps));
+        store('sharedInDrive', String(next.sharedInDrive));
 
         if (
             (partial.syncDir !== undefined && partial.syncDir !== current.syncDir) ||

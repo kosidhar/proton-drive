@@ -938,7 +938,9 @@ describe('the Shared with me folder in the drive (#629)', () => {
         return { drive, calls };
     }
 
-    async function startWith(opts: { engine?: ReturnType<typeof makeFake>; signedIn?: boolean; shared?: SharedDrive | null; localTop?: string[] } = {}) {
+    async function startWith(
+        opts: { engine?: ReturnType<typeof makeFake>; signedIn?: boolean; shared?: SharedDrive | null; localTop?: string[]; shown?: boolean } = {},
+    ) {
         const root = mkdtempSync(path.join(os.tmpdir(), 'pd-control-'));
         cleanups.push(() => rmSync(root, { recursive: true, force: true }));
         const socketPath = path.join(root, 'control.sock');
@@ -948,7 +950,7 @@ describe('the Shared with me folder in the drive (#629)', () => {
             socketPath,
             engine: engine as never,
             shareSignedIn: () => opts.signedIn ?? true,
-            ...(shared ? { sharedDrive: shared, localTopNames: () => opts.localTop ?? [] } : {}),
+            ...(shared ? { sharedDrive: shared, localTopNames: () => opts.localTop ?? [], sharedInDrive: () => opts.shown ?? true } : {}),
         });
         cleanups.push(() => server.stop());
         return { socketPath, engine };
@@ -1020,6 +1022,13 @@ describe('the Shared with me folder in the drive (#629)', () => {
             expect(((await res.json()) as { code: string }).code).toBe('EROFS');
         }
         expect(engine.driveCalls.filter((c) => c[0] !== 'children')).toEqual([]);
+    });
+
+    test("hidden in Settings, the folder isn't there, and its name is My files' (#638)", async () => {
+        const { socketPath, engine } = await startWith({ shown: false });
+        expect(await names(await call(socketPath, '/vfs/children?path='))).toEqual(['Sub folder', 'résumé b.txt']);
+        expect((await post(socketPath, '/vfs/rename', { from: 'a.txt', to: 'Shared with me/a.txt' })).status).toBe(200);
+        expect(engine.driveCalls).toContainEqual(['rename', 'a.txt', 'Shared with me/a.txt', { noReplace: false }]);
     });
 
     test('a path written with extra slashes is refused EROFS too, and the engine is never asked (#633)', async () => {

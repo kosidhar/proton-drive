@@ -32,6 +32,7 @@ export function controlServerOptions(deps: {
     shareLog?: ControlServerOptions['shareLog'];
     sharedDrive?: ControlServerOptions['sharedDrive'];
     localTopNames?: ControlServerOptions['localTopNames'];
+    onSharedInDriveChanged?: (on: boolean) => void;
 }): ControlServerOptions {
     const { socketPath, engine, drive, stateDb } = deps;
     return {
@@ -45,12 +46,14 @@ export function controlServerOptions(deps: {
         shareLog: deps.shareLog,
         sharedDrive: deps.sharedDrive,
         localTopNames: deps.localTopNames,
+        sharedInDrive: () => stateDb.getSettings().sharedInDrive,
         driveMove: (action, from, to) => drive.resolveMove(action, from, to),
         driveSettings: (change) =>
             driveSettings(change, {
                 stateDb,
                 drive,
                 engine,
+                onSharedInDriveChanged: deps.onSharedInDriveChanged,
                 // The setting as just saved, which wins over what the entry says (#92)
                 applyStartAtLogin: () => {
                     const result = syncLoginEntry(stateDb, { explicit: true });

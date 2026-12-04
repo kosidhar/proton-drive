@@ -1040,10 +1040,23 @@ impl State {
 
     /// What an open file of the Shared with me folder is (#629): the downloaded file's size, read-only, with the item's
     /// time from its listing (the cache file's time is its last open, which the daemon's sweep counts from).
-    fn cached_attr(&self, ino: u64, rel: &Path, meta: &Metadata) -> FileAttr {
+    /// An open file answers for itself, wherever its path went: None when `fh` isn't an open file's.
+    fn open_attr(&self, ino: u64, fh: FileHandle) -> Option<FileAttr> {
+        match self.handle(fh)? {
+            Handle::File(file) => file.metadata().ok().map(|meta| self.attr(ino, &Node::Local(meta))),
+            // Read-only still with its path gone (the folder hidden, or signed out): an app reads on to the end
+            Handle::Cached(file) => {
+                let meta = file.metadata().ok()?;
+                Some(self.cached_attr(ino, self.path_of(INodeNo(ino)).as_deref(), &meta))
+            }
+            _ => None,
+        }
+    }
+
+    fn cached_attr(&self, ino: u64, rel: Option<&Path>, meta: &Metadata) -> FileAttr {
         let mut attr = self.attr(ino, &Node::Local(meta.clone()));
         attr.perm = 0o444;
-        let listed = rel.parent().zip(rel.file_name()).and_then(|(parent, name)| {
+        let listed = rel.and_then(|rel| rel.parent().zip(rel.file_name())).and_then(|(parent, name)| {
             self.cached_listing(parent).and_then(|l| l.get(name).map(|e| e.mtime))
         });
         if let Some(mtime) = listed {
@@ -1968,19 +1981,8 @@ impl Filesystem for DriveFs {
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let s = &self.state;
-        // An open file answers for itself, wherever its path went
-        match fh.and_then(|fh| s.handle(fh)) {
-            Some(Handle::File(file)) => {
-                if let Ok(meta) = file.metadata() {
-                    return reply.attr(&TTL, &s.attr(ino.0, &Node::Local(meta)));
-                }
-            }
-            Some(Handle::Cached(file)) => {
-                if let (Ok(meta), Some(rel)) = (file.metadata(), s.path_of(ino)) {
-                    return reply.attr(&TTL, &s.cached_attr(ino.0, &rel, &meta));
-                }
-            }
-            _ => {}
+        if let Some(attr) = fh.and_then(|fh| s.open_attr(ino.0, fh)) {
+            return reply.attr(&TTL, &attr);
         }
         let Some(rel) = s.path_of(ino) else { return reply.error(Errno::ENOENT) };
         let would_wait = rel.parent().is_some_and(|parent| s.listing_would_wait(parent));
@@ -4170,6 +4172,25 @@ mod tests {
     }
 
     #[test]
+    fn an_open_shared_file_answers_for_itself_once_its_path_is_gone() {
+        let cached = Arc::new(Mutex::new(String::new()));
+        let answer = cached.clone();
+        let g = shared_drive("shared-open-gone", move || format!(r#"{{"ok":true,"path":{:?}}}"#, lock(&answer)));
+        *lock(&cached) = g.root.join("shared-cache/abc-def").to_string_lossy().into_owned();
+        let s = &g.drive.state;
+        s.shared_cache.set(g.root.join("shared-cache")).unwrap();
+        s.listing(Path::new(""));
+        let rel = Path::new("Shared with me/a.txt");
+        let ino = s.ino_of(rel);
+        let fh = s.shared_open(ino, 0, rel, libc::O_RDONLY).unwrap();
+        // The folder hidden in Settings (#638), or signed out: its paths go, while an app still reads the file
+        lock(&s.inodes).remove(Path::new("Shared with me"));
+        let attr = s.open_attr(ino, fh).expect("an open file's attributes");
+        assert_eq!((attr.size, attr.perm), (12, 0o444));
+        release(s, fh);
+    }
+
+    #[test]
     fn a_path_outside_the_shared_cache_is_refused_eio() {
         let reply = Arc::new(Mutex::new(String::new()));
         let answer = reply.clone();
@@ -4204,7 +4225,7 @@ mod tests {
         s.listing(Path::new("Shared with me")); // as the lookup before the open did
         // The cache file's time is its last open (the daemon's sweep counts from it), never the item's
         let meta = std::fs::metadata(g.root.join("shared-cache/abc-def")).unwrap();
-        let attr = s.cached_attr(7, Path::new("Shared with me/a.txt"), &meta);
+        let attr = s.cached_attr(7, Some(Path::new("Shared with me/a.txt")), &meta);
         assert_eq!((attr.size, attr.perm, attr.mtime), (12, 0o444, UNIX_EPOCH + Duration::from_millis(5)));
         assert_eq!(attr.kind, FileType::RegularFile);
     }

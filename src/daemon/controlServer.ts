@@ -82,6 +82,8 @@ export interface ControlServerOptions {
     // the top of the backing store, which keep theirs against the folder as the engine's do
     sharedDrive?: SharedDrive;
     localTopNames?: () => string[];
+    // The setting that shows the folder (#638): without it, the folder is shown
+    sharedInDrive?: () => boolean;
     // Where a share route's unexpected failure is logged (only the error's class)
     shareLog?: (line: string) => void;
     // Make a folder in the cloud, in the folder My files or elsewhere by its path; answers the folder made
@@ -171,7 +173,7 @@ type DriveEngine = ControlServerOptions['engine'];
 // signed out, or while the engine can't list its top (its own routes then fail as they do). topNames: the engine's top,
 // when the caller has it
 function sharedRouting(opts: ControlServerOptions, topNames?: string[]): { drive: SharedDrive; root: string } | null {
-    if (!opts.sharedDrive || !(opts.shareSignedIn?.() ?? false)) return null;
+    if (!opts.sharedDrive || !(opts.shareSignedIn?.() ?? false) || !(opts.sharedInDrive?.() ?? true)) return null;
     try {
         const taken = [...(topNames ?? opts.engine.vfsChildren('').map((e) => e.name)), ...(opts.localTopNames?.() ?? [])];
         return { drive: opts.sharedDrive, root: sharedRootName(new Set(taken)) };
