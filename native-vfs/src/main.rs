@@ -1,7 +1,7 @@
 // protondrive-vfs: mounts the Proton Drive folder as a FUSE view of the daemon's backing store plus the cloud's
 // online-only files, which download when an app opens them.
 //
-// protondrive-vfs --mountpoint <dir> --backing <dir> --socket <path>
+// protondrive-vfs --mountpoint <dir> --backing <dir> --socket <path> [--shared-cache <dir>]
 // Exit 0: the session ended because the drive was unmounted (eject). 2: the mount failed. 1: any other error.
 
 /// A line on stderr, which is the daemon's vfs.log: a write that fails (a full disk, say) is dropped, never a panic as
@@ -29,30 +29,34 @@ use std::path::{Path, PathBuf};
 
 use fuser::{Config, MountOption, Session};
 
-const USAGE: &str = "usage: protondrive-vfs --mountpoint <dir> --backing <dir> --socket <path>";
+const USAGE: &str = "usage: protondrive-vfs --mountpoint <dir> --backing <dir> --socket <path> [--shared-cache <dir>]";
 
 #[derive(Debug, PartialEq)]
 struct Args {
     mountpoint: PathBuf,
     backing: PathBuf,
     socket: PathBuf,
+    /// Where the daemon downloads the Shared with me folder's opened files (#629): none from an older daemon, and the
+    /// helper then opens nothing shared
+    shared_cache: Option<PathBuf>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
-    let (mut mountpoint, mut backing, mut socket) = (None, None, None);
+    let (mut mountpoint, mut backing, mut socket, mut shared_cache) = (None, None, None, None);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
             Some("--mountpoint") => &mut mountpoint,
             Some("--backing") => &mut backing,
             Some("--socket") => &mut socket,
+            Some("--shared-cache") => &mut shared_cache,
             _ => return Err(format!("unknown argument {flag:?}")),
         };
         let value = args.next().ok_or_else(|| format!("{} needs a value", flag.to_string_lossy()))?;
         *slot = Some(PathBuf::from(value));
     }
     match (mountpoint, backing, socket) {
-        (Some(mountpoint), Some(backing), Some(socket)) => Ok(Args { mountpoint, backing, socket }),
+        (Some(mountpoint), Some(backing), Some(socket)) => Ok(Args { mountpoint, backing, socket, shared_cache }),
         _ => Err("--mountpoint, --backing and --socket are all required".into()),
     }
 }
@@ -148,7 +152,7 @@ fn run() -> i32 {
         MountOption::NoAtime,
     ];
     config.n_threads = Some(4);
-    let drive = fs::DriveFs::new(args.backing, daemon::DaemonClient::new(args.socket));
+    let drive = fs::DriveFs::new(args.backing, daemon::DaemonClient::new(args.socket), args.shared_cache);
     drive.start_space_refresh();
     drive.start_keepalive();
     // Started before the session opens /dev/fuse, so that the child never holds it
@@ -197,7 +201,15 @@ mod tests {
     #[test]
     fn parses_the_three_paths() {
         let parsed = parse_args(args(&["--socket", "/s", "--mountpoint", "/m", "--backing", "/b"])).unwrap();
-        assert_eq!(parsed, Args { mountpoint: "/m".into(), backing: "/b".into(), socket: "/s".into() });
+        assert_eq!(parsed, Args { mountpoint: "/m".into(), backing: "/b".into(), socket: "/s".into(), shared_cache: None });
+    }
+
+    // Where the Shared with me folder's opened files are (#629): an older daemon doesn't pass it
+    #[test]
+    fn parses_the_optional_shared_cache() {
+        let given = ["--socket", "/s", "--mountpoint", "/m", "--backing", "/b", "--shared-cache", "/c"];
+        assert_eq!(parse_args(args(&given)).unwrap().shared_cache, Some("/c".into()));
+        assert!(parse_args(args(&["--mountpoint", "/m", "--backing", "/b", "--shared-cache", "/c"])).is_err());
     }
 
     #[test]
