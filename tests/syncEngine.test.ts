@@ -12469,6 +12469,27 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 }
             });
 
+            test('downloads from the Shared with me folder count toward the same notice (#632)', async () => {
+                stateDb.updateSettings({ notificationsEnabled: true });
+                const asked: string[] = [];
+                const d = setup();
+                const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                    ...uploadAtOnce,
+                    ...roomyDisk,
+                    backingDir: path.join(tempDir, 'files'),
+                    moveToDesktopTrash: async () => false,
+                    askWithActions: async (n) => (asked.push(n.body), null),
+                });
+                for (let i = 0; i < 10; i++) d.add(`Big/f${i}.txt`, `${i}`);
+                await engine.reconcileNow();
+                for (let i = 0; i < 10; i++) await engine.hydrate(`Big/f${i}.txt`, { opener: 'rg' });
+                engine.countDownload(undefined); // an opener not known counts nothing
+                for (let i = 0; i < 10; i++) engine.countDownload('rg');
+                expect(asked).toEqual([]);
+                engine.countDownload('rg');
+                expect(asked).toEqual(['It has downloaded 21 files in the last minute.']);
+            });
+
             test('without buttons the notice says where to block the app, and with notifications off nothing is said', async () => {
                 const d = setup();
                 let asked = 0;

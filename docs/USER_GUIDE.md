@@ -112,7 +112,7 @@ open the Proton Drive trash in your browser, where you can restore items.
 
 Any app that opens an online-only file downloads it, so copying files out of the drive works. When one app other than
 Files downloads more than 20 files in a minute, for example a code indexer or `rg`, a notification says so, with a
-**Block this app** button.
+**Block this app** button. Files opened in **Shared with me** count too.
 
 - **What blocking does:** a blocked app can't download online-only files any more. Files it already has on this
   computer still open.
