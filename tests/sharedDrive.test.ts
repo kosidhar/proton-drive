@@ -1,7 +1,12 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { NodeType } from '@protontech/drive-sdk';
 
-import { createSharedDrive, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { cacheFileName, createSharedDrive, sharedRootName, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 
 // The read-only Shared with me folder of the virtual drive (#629): what others share with the owner, listed live
 
@@ -182,5 +187,126 @@ describe('the Shared with me folder: names and listings (#629)', () => {
         await during;
         await drive.children('');
         expect(proton.calls.top).toBe(4);
+    });
+});
+
+const dirs: string[] = [];
+afterEach(() => {
+    while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+// A drive with a real cache folder, a backing folder next to it that nothing may touch, and a fake download that
+// writes the bytes and counts itself
+function withCache(over: Partial<SharedDriveDeps> = {}) {
+    const root = mkdtempSync(join(tmpdir(), 'shared-drive-'));
+    dirs.push(root);
+    const cacheDir = join(root, 'shared-cache');
+    const backing = join(root, 'backing');
+    mkdirSync(backing);
+    const counter = { fetches: 0, fail: false };
+    const made = makeDrive({
+        cacheDir,
+        fetchFile: async (_node, toPath) => {
+            counter.fetches++;
+            await Bun.sleep(2);
+            await writeFile(toPath, 'hello world\n', { flag: 'wx' });
+            if (counter.fail) throw new Error('connection lost');
+        },
+        ...over,
+    });
+    return { ...made, cacheDir, backing, counter };
+}
+
+describe('the Shared with me folder: opening files (#629)', () => {
+    test('a cache file is named from the node and revision uids, never the item name', () => {
+        const name = cacheFileName('uid-q1', 'rev-1');
+        expect(name).toMatch(/^[0-9a-f]{64}-[0-9a-f]{16}$/);
+        expect(cacheFileName('uid-q1', 'rev-2').slice(0, 65)).toBe(name.slice(0, 65));
+        expect(cacheFileName('uid-q1', 'rev-2')).not.toBe(name);
+    });
+
+    test('an open downloads into the cache once and answers its path; the backing store is never touched', async () => {
+        const { drive, cacheDir, backing, counter } = withCache();
+        const { path } = await drive.hydrate('Team/Plans/q1.txt');
+        expect(path).toBe(join(cacheDir, cacheFileName('uid-q1', 'rev-1')));
+        expect(readFileSync(path, 'utf8')).toBe('hello world\n');
+        expect((statSync(cacheDir).mode & 0o777).toString(8)).toBe('700');
+        expect(await drive.hydrate('Team/Plans/q1.txt')).toEqual({ path });
+        expect(counter.fetches).toBe(1);
+        expect(readdirSync(backing)).toEqual([]);
+        expect(readdirSync(cacheDir)).toEqual([cacheFileName('uid-q1', 'rev-1')]);
+    });
+
+    test('two opens at once download once', async () => {
+        const { drive, counter } = withCache();
+        const [one, two] = await Promise.all([drive.hydrate('Team/Plans/q1.txt'), drive.hydrate('Team/Plans/q1.txt')]);
+        expect(one).toEqual(two);
+        expect(counter.fetches).toBe(1);
+    });
+
+    test('a new revision downloads again and removes the old file', async () => {
+        const { drive, proton, cacheDir, counter } = withCache();
+        const old = (await drive.hydrate('Team/Plans/q1.txt')).path;
+        proton.children.plans[0].activeRevision = { uid: 'rev-2', claimedSize: 12, claimedModificationTime: T };
+        drive.invalidate();
+        const { path } = await drive.hydrate('Team/Plans/q1.txt');
+        expect(path).toBe(join(cacheDir, cacheFileName('uid-q1', 'rev-2')));
+        expect(counter.fetches).toBe(2);
+        expect(existsSync(old)).toBe(false);
+        expect(readdirSync(cacheDir)).toEqual([cacheFileName('uid-q1', 'rev-2')]);
+    });
+
+    test('a folder, the top, a Doc, or a blocked app is refused', async () => {
+        const { drive, counter } = withCache({ blockedApps: () => ['blocked-app'] });
+        await expect(drive.hydrate('Team')).rejects.toMatchObject({ code: 'EISDIR' });
+        await expect(drive.hydrate('')).rejects.toMatchObject({ code: 'EISDIR' });
+        await expect(drive.hydrate('Team/Notes.protondoc')).rejects.toMatchObject({ code: 'EPERM' });
+        await expect(drive.hydrate('Team/Plans/q1.txt', 'blocked-app')).rejects.toMatchObject({ code: 'EACCES' });
+        await expect(drive.hydrate('Team/Plans/nope.txt')).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(counter.fetches).toBe(0);
+    });
+
+    test('a download that would leave less than LOCAL_RESERVE_BYTES free is refused', async () => {
+        const { drive, counter } = withCache({ freeBytes: async () => LOCAL_RESERVE_BYTES + 5 });
+        await expect(drive.hydrate('Team/Plans/q1.txt')).rejects.toMatchObject({ code: 'ENOSPC' });
+        expect(counter.fetches).toBe(0);
+    });
+
+    test('a failed download leaves no file, temp or cached', async () => {
+        const { drive, cacheDir, counter } = withCache();
+        counter.fail = true;
+        await expect(drive.hydrate('Team/Plans/q1.txt')).rejects.toMatchObject({ code: 'EIO' });
+        expect(readdirSync(cacheDir)).toEqual([]);
+    });
+
+    test('sweep removes files not opened for 30 days and old temps; clearCache removes everything', async () => {
+        const { drive, clock, cacheDir } = withCache();
+        const { path } = await drive.hydrate('Team/Plans/q1.txt');
+        const day = 86_400;
+        const now = clock.now / 1000;
+        const old = join(cacheDir, cacheFileName('other', 'rev'));
+        const temp = join(cacheDir, '.proton-drive-tmp-shared-1234');
+        writeFileSync(old, 'x');
+        writeFileSync(temp, 'x');
+        utimesSync(old, now - 31 * day, now - 31 * day);
+        utimesSync(path, now - 29 * day, now - 29 * day);
+        await drive.sweep();
+        expect(readdirSync(cacheDir)).toEqual([cacheFileName('uid-q1', 'rev-1')]);
+
+        // An open counts as a use: 29 days later still, the file is kept 30 days from that open
+        utimesSync(path, now - 29 * day, now - 29 * day);
+        await drive.hydrate('Team/Plans/q1.txt');
+        clock.now += 2 * day * 1000;
+        await drive.sweep();
+        expect(existsSync(path)).toBe(true);
+
+        await drive.clearCache();
+        expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+    });
+
+    test('a sweep with no cache folder does nothing', async () => {
+        const { drive, cacheDir } = withCache();
+        await drive.sweep();
+        expect(existsSync(cacheDir)).toBe(false);
     });
 });

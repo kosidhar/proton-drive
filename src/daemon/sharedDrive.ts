@@ -1,10 +1,15 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { chmod, lstat, mkdir, readdir, rename, rm, utimes } from 'node:fs/promises';
+import path from 'node:path';
+
 import { NodeType, type Logger, type NodeEntity, type ProtonDriveClient } from '@protontech/drive-sdk';
 
 import { remoteNameProblem, syncableName } from '../sdk/node';
 import { loadSharedWithMe } from '../sdk/paths';
 import { docRecordOf, placeholderContent, placeholderName } from '../sync/docNodes';
 import { DriveOpError, type VfsEntry } from '../sync/driveOps';
-import { downloadNames } from './sharedWithMe';
+import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
+import { downloadNames, TEMP_PREFIX } from './sharedWithMe';
 
 // The virtual drive's read-only Shared with me folder (#629): what others share with the owner, as the Shared with me
 // page lists it, listed live from Proton and kept in memory for a minute. Nothing here touches the sync: no index, no
@@ -12,6 +17,17 @@ import { downloadNames } from './sharedWithMe';
 
 export const SHARED_ROOT_NAME = 'Shared with me';
 const LISTING_TTL_MS = 60_000;
+// A cached file not opened for this long is removed
+const UNUSED_MS = 30 * 86_400_000;
+const CACHE_TEMP_PREFIX = `${TEMP_PREFIX}shared-`;
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+// A cached file's name: from the node's uid and its revision's, never the item's name (someone else's text). A node's
+// revisions share the first part, so a new one finds the old ones to remove
+export function cacheFileName(nodeUid: string, revisionUid: string): string {
+    return `${sha256(nodeUid)}-${sha256(revisionUid).slice(0, 16)}`;
+}
 
 // The folder's name at the top of the drive: a real item of My files keeps its name, and the folder is numbered
 export function sharedRootName(taken: ReadonlySet<string>): string {
@@ -131,6 +147,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     const fetching = new Map<string, Promise<Map<string, Item>>>();
     // Bumped by invalidate: a fetch that began before it is kept only as a fallback, never as fresh
     let generation = 0;
+    // The downloads under way, by cache file name
+    const downloading = new Map<string, Promise<{ path: string }>>();
 
     async function fetchItems(uid: string): Promise<Map<string, Item>> {
         if (uid === TOP) return topItems(await loadSharedWithMe(sdk));
@@ -183,6 +201,42 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         return item;
     }
 
+    async function download(node: NodeEntity, revisionUid: string, size: number): Promise<{ path: string }> {
+        const { cacheDir } = deps;
+        const name = cacheFileName(node.uid, revisionUid);
+        const target = path.join(cacheDir, name);
+        await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+        await chmod(cacheDir, 0o700);
+        try {
+            if ((await lstat(target)).isFile()) {
+                // An open is a use: the sweep counts 30 days from the last one
+                const now = deps.now() / 1000;
+                await utimes(target, now, now);
+                return { path: target };
+            }
+        } catch {
+            // Not cached
+        }
+        if ((await deps.freeBytes(cacheDir)) - size < LOCAL_RESERVE_BYTES) {
+            throw new DriveOpError('ENOSPC', "Not enough room on this computer's disk");
+        }
+        const temp = path.join(cacheDir, `${CACHE_TEMP_PREFIX}${randomUUID()}`);
+        try {
+            await deps.fetchFile(node, temp);
+            await rename(temp, target);
+        } catch (e) {
+            await rm(temp, { force: true }).catch(() => {});
+            deps.logger.warn(`Shared with me: a download failed: ${e instanceof Error ? e.message : String(e)}`);
+            throw e instanceof DriveOpError ? e : new DriveOpError('EIO', "Proton Drive couldn't download the file", { cause: e });
+        }
+        // The node's older revisions go; an app that has one open reads on to its end
+        const prefix = name.slice(0, name.indexOf('-') + 1);
+        for (const other of await readdir(cacheDir).catch(() => [] as string[])) {
+            if (other !== name && other.startsWith(prefix)) await rm(path.join(cacheDir, other), { force: true }).catch(() => {});
+        }
+        return { path: target };
+    }
+
     return {
         async children(rel) {
             const item = await itemAt(partsOf(rel));
@@ -191,8 +245,20 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             return [...items.values()].map((i) => i.entry).sort(byName);
         },
 
-        async hydrate() {
-            throw new DriveOpError('EIO', 'Not yet');
+        async hydrate(rel, opener) {
+            // An app the user blocked is refused first, quietly, as in My files
+            if (opener !== undefined && deps.blockedApps().includes(opener)) throw new DriveOpError('EACCES', `Blocked: ${opener}`);
+            const item = await itemAt(partsOf(rel));
+            if (!item || item.entry.type === 'folder') throw new DriveOpError('EISDIR', 'Not a file');
+            if (item.entry.placeholder) throw new DriveOpError('EPERM', 'A Proton Doc or Sheet opens in the browser');
+            const revision = item.node.activeRevision;
+            if (!revision) throw new DriveOpError('EIO', 'The file has no content in Proton Drive');
+            const name = cacheFileName(item.node.uid, revision.uid);
+            const running = downloading.get(name);
+            if (running) return running;
+            const pending = download(item.node, revision.uid, item.entry.size).finally(() => downloading.delete(name));
+            downloading.set(name, pending);
+            return pending;
         },
 
         invalidate() {
@@ -205,8 +271,24 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             generation++;
             fetching.clear();
             listings.clear();
+            await rm(deps.cacheDir, { recursive: true, force: true });
         },
 
-        async sweep() {},
+        // Temps go only while nothing downloads: a download's own temp, and the one its download writes first, are
+        // temps of a running download then
+        async sweep() {
+            const cutoff = deps.now() - UNUSED_MS;
+            for (const name of await readdir(deps.cacheDir).catch(() => [] as string[])) {
+                const full = path.join(deps.cacheDir, name);
+                try {
+                    const stat = await lstat(full);
+                    if (!stat.isFile()) continue;
+                    const stale = name.startsWith(TEMP_PREFIX) ? downloading.size === 0 : stat.mtimeMs < cutoff;
+                    if (stale) await rm(full, { force: true });
+                } catch {
+                    // Left for the next sweep
+                }
+            }
+        },
     };
 }
