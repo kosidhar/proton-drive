@@ -459,11 +459,11 @@ describe('the Shared with me folder: opening files (#629)', () => {
         expect(proton.calls.top).toBe(0);
         await drive.children('Team/Plans');
         await drive.hydrate('Team/Plans/q1.txt');
-        const online = { availability: 'online-only' as const, transfer: null };
+        const online = { availability: 'online-only' as const, transfer: null, readOnly: true as const }; // no actions in Files (#648)
         expect(drive.states('')).toEqual({ self: null, children: { 'Report.pdf': online, 'Report (1).pdf': online, Team: null } });
         const team = drive.states('Team')!;
         expect(Object.values(team.children)).toEqual([null, null]); // a Doc and a folder
-        expect(drive.states('Team/Plans')).toEqual({ self: null, children: { 'q1.txt': { availability: 'downloaded', transfer: null } } });
+        expect(drive.states('Team/Plans')).toEqual({ self: null, children: { 'q1.txt': { availability: 'downloaded', transfer: null, readOnly: true } } });
         rmSync(join(cacheDir, cacheFileName('uid-q1', 'rev-1')));
         expect(drive.states('Team/Plans')!.children['q1.txt']).toEqual(online);
         expect(drive.states('Nope')).toBeNull();

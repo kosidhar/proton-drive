@@ -1063,6 +1063,24 @@ describe('the Shared with me folder in the drive (#629)', () => {
         expect(engine.driveCalls).toContainEqual(['rename', 'a.txt', 'Shared with me/a.txt', { noReplace: false }]);
     });
 
+    test("the drive's actions on what is shared with you are refused, saying why, and the engine is never asked (#648)", async () => {
+        const { socketPath, engine } = await startWith();
+        for (const path of ['Shared with me', 'Shared with me/Team/a.txt', '/Shared with me/Team']) {
+            for (const action of ['pin', 'free', 'hide']) {
+                const res = await post(socketPath, '/availability', { path, action });
+                expect(res.status).toBe(400);
+                expect(await res.json()).toEqual({ error: "Items shared with you are read-only: they can't be kept on this device, freed or hidden" });
+            }
+        }
+        expect(engine.calls).toEqual([]);
+    });
+
+    test('at the top, the folder has no status icon and no actions in Files (#648)', async () => {
+        const { socketPath } = await startWith();
+        const res = await call(socketPath, `/fm/states?path=${encodeURIComponent('/home/u/ProtonDrive')}`);
+        expect(((await res.json()) as { children: Record<string, unknown> }).children).toEqual({ 'Shared with me': null });
+    });
+
     test('a path written with extra slashes is refused EROFS too, and the engine is never asked (#633)', async () => {
         const { socketPath, engine } = await startWith();
         const refused = [

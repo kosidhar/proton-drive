@@ -415,7 +415,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             for (const [name, { entry, node }] of items) {
                 const revision = node.activeRevision;
                 const cached = revision && existsSync(path.join(deps.cacheDir, cacheFileName(node.uid, revision.uid)));
-                children[name] = entry.type === 'file' && !entry.placeholder ? { availability: cached ? 'downloaded' : 'online-only', transfer: null } : null;
+                const availability = cached ? 'downloaded' : 'online-only';
+                children[name] = entry.type === 'file' && !entry.placeholder ? { availability, transfer: null, readOnly: true } : null;
             }
             return { self: null, children };
         },

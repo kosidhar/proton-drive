@@ -20,7 +20,7 @@ import {
 } from '../sdk';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
-import { ProtonDriveSyncEngine } from '../sync/syncEngine';
+import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 import { APP_PACKAGE_VERSION } from '../version';
 import type { Logger, NodeEntity } from '@protontech/drive-sdk';
@@ -184,6 +184,17 @@ export async function startSyncDaemon(options: {
     };
     // The folder's name at the top of the drive: numbered when My files has an item of that name
     const sharedRoot = () => sharedRootName(new Set([...engine.vfsChildren('').map((e) => e.name), ...localTopNames()]));
+    // Whether a drive path is the Shared with me folder or in it, while the drive shows it
+    const inSharedFolder = (relPath: string) => {
+        const rel = drivePathOrNull(relPath);
+        if (rel === null || !runtime.auth.isLoggedIn() || !stateDb.getSettings().sharedInDrive) return false;
+        try {
+            const root = sharedRoot();
+            return rel === root || rel.startsWith(`${root}/`);
+        } catch {
+            return false;
+        }
+    };
     // The folder lists again, and the file manager and the helper are told it changed
     const refreshShared = () => {
         sharedDrive.invalidate();
@@ -614,6 +625,8 @@ export async function startSyncDaemon(options: {
                 share: createShareService({
                     sdk: runtime.sdk,
                     nodeFor: (relPath) => {
+                        // Dolphin's Share is offered everywhere in the drive (#648)
+                        if (inSharedFolder(relPath)) return { refused: "Shared with you: it can't be shared from this computer" };
                         if (engine.availability.hiddenBy(relPath)) {
                             return { refused: 'Hidden from this computer: unhide it in Settings to share it' };
                         }
