@@ -453,6 +453,33 @@ describe('the Shared with me folder: opening files (#629)', () => {
         await forgetSharedCache(root);
     });
 
+    test('status icons come from memory: files downloaded or online-only, none for folders and Docs (#637)', async () => {
+        const { drive, proton, cacheDir } = withCache();
+        expect(drive.states('')).toBeNull(); // never listed: nothing, and nothing fetched
+        expect(proton.calls.top).toBe(0);
+        await drive.children('Team/Plans');
+        await drive.hydrate('Team/Plans/q1.txt');
+        const online = { availability: 'online-only' as const, transfer: null };
+        expect(drive.states('')).toEqual({ self: null, children: { 'Report.pdf': online, 'Report (1).pdf': online, Team: null } });
+        const team = drive.states('Team')!;
+        expect(Object.values(team.children)).toEqual([null, null]); // a Doc and a folder
+        expect(drive.states('Team/Plans')).toEqual({ self: null, children: { 'q1.txt': { availability: 'downloaded', transfer: null } } });
+        rmSync(join(cacheDir, cacheFileName('uid-q1', 'rev-1')));
+        expect(drive.states('Team/Plans')!.children['q1.txt']).toEqual(online);
+        expect(drive.states('Nope')).toBeNull();
+        expect(drive.states('Team/Plans/q1.txt')).toBeNull();
+        expect(proton.calls.top).toBe(1);
+    });
+
+    test('a sweep says how many files it removed (#637)', async () => {
+        const { drive, clock, cacheDir } = withCache();
+        await drive.hydrate('Team/Plans/q1.txt');
+        expect(await drive.sweep()).toBe(0);
+        clock.now += 31 * 86_400_000;
+        expect(await drive.sweep()).toBe(1);
+        expect(readdirSync(cacheDir)).toEqual([]);
+    });
+
     test('a sweep with no cache folder does nothing', async () => {
         const { drive, cacheDir } = withCache();
         await drive.sweep();
