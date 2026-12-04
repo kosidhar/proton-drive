@@ -70,10 +70,34 @@ fn kind_icon(kind: Kind) -> (&'static str, Color32) {
     }
 }
 
-/// Whether ⋯ would hold anything: Download (a file) or Leave (an item shared with the account directly). An item
-/// that couldn't be read, or of a kind this app doesn't know, offers only Open.
+/// What an item's ⋯ menu holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MenuEntry {
+    ShowInFiles,
+    Download,
+    Leave,
+}
+
+/// The ⋯ menu's entries: Show in Files (an item the drive's Shared with me folder has, #636), Download (a file) and
+/// Leave (an item shared with the account directly). An item that couldn't be read, or of a kind this app doesn't
+/// know, offers only Open.
+fn menu_entries(item: &Item) -> Vec<MenuEntry> {
+    if item.unreadable.is_some() || item.kind == Kind::Other {
+        return Vec::new();
+    }
+    [
+        (item.drive_path.is_some(), MenuEntry::ShowInFiles),
+        (item.kind == Kind::File, MenuEntry::Download),
+        (item.can_leave, MenuEntry::Leave),
+    ]
+    .into_iter()
+    .filter_map(|(offered, entry)| offered.then_some(entry))
+    .collect()
+}
+
+/// Whether ⋯ would hold anything.
 fn has_more(item: &Item) -> bool {
-    item.unreadable.is_none() && item.kind != Kind::Other && (item.kind == Kind::File || item.can_leave)
+    !menu_entries(item).is_empty()
 }
 
 /// The Shared by column's words: the address, or that it is unknown, and whether to mark it ⚠. Without an address,
@@ -651,8 +675,7 @@ impl ProtonDriveNativeApp {
         }
     }
 
-    /// The ⋯ menu of an item, under its button: Download for a file, Leave where the item can be left. Closes on a
-    /// pick, Escape or a click outside it.
+    /// The ⋯ menu of an item, under its button (see menu_entries). Closes on a pick, Escape or a click outside it.
     fn shared_with_me_menu(&mut self, ctx: &egui::Context) {
         let Some((uid, anchor)) = self.shared_with_me.menu.clone() else { return };
         let Some(item) = self.listing_item(&uid).filter(has_more) else {
@@ -660,7 +683,7 @@ impl ProtonDriveNativeApp {
             return;
         };
         crate::click_shield(ctx, "shared_with_me_menu_shield", egui::Order::Foreground, None);
-        let (download, leave) = (item.kind == Kind::File, item.can_leave);
+        let entries = menu_entries(&item);
         let mut picked = None;
         egui::Area::new(egui::Id::new(MENU_ID))
             .order(egui::Order::Tooltip)
@@ -669,11 +692,15 @@ impl ProtonDriveNativeApp {
             .show(ctx, |ui| {
                 home::menu_frame().show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    if download && home::menu_item(ui, None, "Download", 168.0).clicked() {
-                        picked = Some(true);
-                    }
-                    if leave && home::menu_item(ui, None, "Leave", 168.0).clicked() {
-                        picked = Some(false);
+                    for entry in &entries {
+                        let label = match entry {
+                            MenuEntry::ShowInFiles => "Show in Files",
+                            MenuEntry::Download => "Download",
+                            MenuEntry::Leave => "Leave",
+                        };
+                        if home::menu_item(ui, None, label, 168.0).clicked() {
+                            picked = Some(*entry);
+                        }
                     }
                 });
             });
@@ -688,8 +715,13 @@ impl ProtonDriveNativeApp {
             ctx.request_repaint();
         }
         match picked {
-            Some(true) => self.send_download(uid),
-            Some(false) => {
+            Some(MenuEntry::ShowInFiles) => {
+                if let Some(rel) = &item.drive_path {
+                    home::show_in_files(&std::path::Path::new(&self.status.sync_dir).join(rel));
+                }
+            }
+            Some(MenuEntry::Download) => self.send_download(uid),
+            Some(MenuEntry::Leave) => {
                 let question = model::leave_question(&item);
                 self.pending_confirm = Some(PendingConfirm::LeaveShared { uid, question });
             }
@@ -709,6 +741,36 @@ mod tests {
         assert_eq!(format_date(1_798_675_200_000, 0), "31 Dec 2026");
     }
 
+    // #636: Show in Files for an item the drive's Shared with me folder has
+    #[test]
+    fn the_menu_shows_in_files_only_what_the_drive_has() {
+        let item = |kind: Kind, can_leave: bool, drive_path: Option<&str>| Item {
+            uid: "v~1".into(),
+            name: Some("a".into()),
+            kind,
+            shared_by: None,
+            shared_by_verified: false,
+            shared_at: None,
+            role: crate::shared_with_me::Role::Viewer,
+            can_leave,
+            unreadable: None,
+            drive_path: drive_path.map(String::from),
+        };
+        use MenuEntry::*;
+        let path = Some("Shared with me/a");
+        assert_eq!(menu_entries(&item(Kind::File, true, path)), vec![ShowInFiles, Download, Leave]);
+        assert_eq!(menu_entries(&item(Kind::Folder, false, path)), vec![ShowInFiles]);
+        assert_eq!(menu_entries(&item(Kind::Folder, false, None)), vec![]);
+        assert_eq!(menu_entries(&item(Kind::File, false, None)), vec![Download]);
+        assert!(!has_more(&item(Kind::Folder, false, None)));
+        let read: Item = serde_json::from_value(serde_json::json!({
+            "uid": "v~1", "name": "a", "kind": "file", "sharedBy": null, "sharedByVerified": false, "sharedAt": null,
+            "role": "viewer", "canLeave": true, "drivePath": "Shared with me/a"
+        }))
+        .unwrap();
+        assert_eq!(read.drive_path.as_deref(), path);
+    }
+
     #[test]
     fn a_sharer_that_isnt_known_is_a_dash_and_only_an_unverified_one_is_marked() {
         let item = |shared_by: Option<&str>, verified: bool, can_leave: bool, unreadable: bool| Item {
@@ -721,6 +783,7 @@ mod tests {
             role: crate::shared_with_me::Role::Viewer,
             can_leave,
             unreadable: unreadable.then(|| "Proton Drive couldn't load this item".to_string()),
+            drive_path: None,
         };
         let text = |i: Item| sharer_text(&i);
         assert_eq!(text(item(Some("sam@proton.me"), true, true, false)), ("sam@proton.me".into(), false));

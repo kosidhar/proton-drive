@@ -40,6 +40,8 @@ export interface SharedWithMeItem {
     // Only an item shared with the user directly can be left: one inherited from a folder above can't
     canLeave: boolean;
     unreadable?: string;
+    // Its path in the drive (from the sync folder), while the drive's Shared with me folder shows it (#636)
+    drivePath?: string;
 }
 
 export interface SharedWithMeService {

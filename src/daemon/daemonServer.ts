@@ -31,7 +31,7 @@ import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
-import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName } from './sharedDrive';
+import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, withDrivePaths } from './sharedDrive';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
@@ -182,11 +182,13 @@ export async function startSyncDaemon(options: {
             return [];
         }
     };
+    // The folder's name at the top of the drive: numbered when My files has an item of that name
+    const sharedRoot = () => sharedRootName(new Set([...engine.vfsChildren('').map((e) => e.name), ...localTopNames()]));
     // The folder lists again, and the file manager and the helper are told it changed
     const refreshShared = () => {
         sharedDrive.invalidate();
         try {
-            engine.stateEvents.touchSubtree(sharedRootName(new Set([...engine.vfsChildren('').map((e) => e.name), ...localTopNames()])));
+            engine.stateEvents.touchSubtree(sharedRoot());
         } catch {
             // The engine can't list now: the helper lists the folder again within a minute
         }
@@ -619,17 +621,25 @@ export async function startSyncDaemon(options: {
                     logActivity: (entry) => stateDb.logActivity(entry),
                     now: Date.now,
                 }),
-                sharedWithMe: refreshingShared(
-                    createSharedWithMeService({
-                        sdk: runtime.sdk,
-                        logActivity: (entry) => stateDb.logActivity(entry),
-                        now: Date.now,
-                        downloadsDir: () => resolveDownloadsDir(),
-                        freeBytes,
-                        fetchFile: fetchSharedFile,
-                        logError: (line) => runtime.logger.error(line),
-                    }),
-                    refreshShared,
+                // Each item's path in the drive while the folder shows it, for the page's Show in Files (#636)
+                sharedWithMe: withDrivePaths(
+                    refreshingShared(
+                        createSharedWithMeService({
+                            sdk: runtime.sdk,
+                            logActivity: (entry) => stateDb.logActivity(entry),
+                            now: Date.now,
+                            downloadsDir: () => resolveDownloadsDir(),
+                            freeBytes,
+                            fetchFile: fetchSharedFile,
+                            logError: (line) => runtime.logger.error(line),
+                        }),
+                        refreshShared,
+                    ),
+                    async () => {
+                        if (!drive.status().mounted || !stateDb.getSettings().sharedInDrive || !runtime.auth.isLoggedIn()) return null;
+                        const root = sharedRoot();
+                        return new Map([...(await sharedDrive.topNames())].map(([uid, name]) => [uid, `${root}/${name}`]));
+                    },
                 ),
                 sharedDrive,
                 localTopNames,

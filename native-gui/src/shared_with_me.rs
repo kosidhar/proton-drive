@@ -79,6 +79,9 @@ pub struct Item {
     /// Why the item can't be read, in words to show as is: its row offers only Open
     #[serde(default)]
     pub unreadable: Option<String>,
+    /// Its path in the drive from the sync folder, while the drive's Shared with me folder shows it (#636)
+    #[serde(default)]
+    pub drive_path: Option<String>,
 }
 
 /// What GET /share/with-me gives.
@@ -358,6 +361,7 @@ pub fn fake_shared_with_me(state: &str, now_ms: i64) -> Option<Result<Listing, S
         role,
         can_leave,
         unreadable: None,
+        drive_path: None,
     };
     let invitations = vec![
         invitation("Trip photos", Some("Trip photos"), Kind::Folder, Some("sam@example.com"), true, Role::Viewer),
@@ -442,6 +446,7 @@ mod tests {
             role: Role::Viewer,
             can_leave: true,
             unreadable: None,
+            drive_path: None,
         }
     }
 
