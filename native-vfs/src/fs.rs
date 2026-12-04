@@ -858,6 +858,9 @@ impl State {
         if let (true, Some(remote)) = (is_root(rel), &remote) {
             self.note_shared_root(&local, remote);
         }
+        // A shared folder the daemon couldn't list (Proton slow, say) answers empty this once, and is asked again at the
+        // next lookup rather than shown empty for a while
+        let keep = !(shared && remote.is_none());
         let mut entries = listing::merge_listing(local, remote.unwrap_or_default(), is_root(rel));
         if is_root(rel) {
             // The drive's own trash folder stands in for anything of that name, and isn't listed
@@ -867,7 +870,7 @@ impl State {
         let mut listings = lock(&self.listings);
         listings.retain(|_, c| c.at.elapsed() < LISTING_TTL);
         // Something changed through the drive while this was read: it answers this once, but isn't kept
-        if self.listing_epoch.load(Ordering::SeqCst) == epoch {
+        if keep && self.listing_epoch.load(Ordering::SeqCst) == epoch {
             listings.insert(rel.to_path_buf(), CachedListing { at: Instant::now(), listing: merged.clone() });
         } else {
             listings.remove(rel);
@@ -960,6 +963,41 @@ impl State {
         self.is_shared_path(rel).then_some(Errno::EROFS)
     }
 
+    /// opendir's work: the folder's rows as listed now, held for readdir.
+    fn open_dir(&self, ino: INodeNo, rel: PathBuf, reply: ReplyOpen) {
+        let s = self;
+        let entries: Vec<(OsString, FileType)> = if s.is_trash_path(&rel) {
+            if !matches!(s.trash.node(&rel), Some(TrashNode::Root | TrashNode::Files | TrashNode::Info)) {
+                return reply.error(Errno::ENOTDIR);
+            }
+            let kind = |folder: bool| if folder { FileType::Directory } else { FileType::RegularFile };
+            s.trash.list(&rel).into_iter().map(|(name, folder)| (name, kind(folder))).collect()
+        } else {
+            let kind = |e: &Entry| if e.kind == Kind::Folder { FileType::Directory } else { FileType::RegularFile };
+            let listed = s.listing(&rel);
+            s.record_seen_dir(&rel, &listed.entries);
+            listed.entries.iter().map(|e| (e.name.clone(), kind(e))).collect()
+        };
+        let parent_ino = rel.parent().map_or(ROOT_INO, |p| s.ino_of(p));
+        let mut rows = vec![
+            DirRow { ino: ino.0, kind: FileType::Directory, name: ".".into() },
+            DirRow { ino: parent_ino, kind: FileType::Directory, name: "..".into() },
+        ];
+        let mut inodes = lock(&s.inodes);
+        for (name, kind) in entries {
+            rows.push(DirRow { ino: inodes.ino_of(&rel.join(&name)), kind, name });
+        }
+        drop(inodes);
+        reply.opened(s.add_handle(ino.0, Handle::Dir(Arc::new(rows))), FopenFlags::empty());
+    }
+
+    /// Whether listing the folder `dir` would wait on Proton: a folder of the Shared with me folder without a fresh
+    /// listing (#629). A request that needs one is answered on a thread of its own, so a slow listing never takes the
+    /// few threads the kernel's requests come in on, and with them all of My files.
+    fn listing_would_wait(&self, dir: &Path) -> bool {
+        self.is_shared_path(dir) && self.fresh_listing(dir).is_none()
+    }
+
     /// How long a listing of `rel` waits for the daemon: longer in the Shared with me folder, listed live (#629).
     fn listing_timeout(&self, rel: &Path) -> Duration {
         self.daemon.listing_timeout(self.is_shared_path(rel))
@@ -986,6 +1024,20 @@ impl State {
         })?;
         self.refresh_size(ino);
         Ok(self.add_handle(ino, Handle::Cached(Arc::new(file))))
+    }
+
+    /// What an open file of the Shared with me folder is (#629): the downloaded file's size, read-only, with the item's
+    /// time from its listing (the cache file's time is its last open, which the daemon's sweep counts from).
+    fn cached_attr(&self, ino: u64, rel: &Path, meta: &Metadata) -> FileAttr {
+        let mut attr = self.attr(ino, &Node::Local(meta.clone()));
+        attr.perm = 0o444;
+        let listed = rel.parent().zip(rel.file_name()).and_then(|(parent, name)| {
+            self.cached_listing(parent).and_then(|l| l.get(name).map(|e| e.mtime))
+        });
+        if let Some(mtime) = listed {
+            (attr.atime, attr.mtime, attr.ctime, attr.crtime) = (mtime, mtime, mtime, mtime);
+        }
+        attr
     }
 
     /// The file the daemon named for an open in the Shared with me folder, only when it is a file right inside
@@ -1100,12 +1152,13 @@ impl State {
                     flags: 0,
                 }
             }
-            // The Shared with me folder and all in it are read-only (#629)
+            // The Shared with me folder's files are read-only (#629). Its folders keep their write bits: the kernel checks
+            // them (default_permissions) before the helper sees a change, and the unlinker's announcements of a new or
+            // gone share must get past that check. The helper refuses every other change there with EROFS
             Node::Online(entry) => match (entry.kind, entry.shared) {
                 (Kind::File, false) => virtual_attr(FileType::RegularFile, 0o644, entry.size, entry.mtime),
-                (Kind::Folder, false) => virtual_attr(FileType::Directory, 0o755, 0, entry.mtime),
                 (Kind::File, true) => virtual_attr(FileType::RegularFile, 0o444, entry.size, entry.mtime),
-                (Kind::Folder, true) => virtual_attr(FileType::Directory, 0o555, 0, entry.mtime),
+                (Kind::Folder, _) => virtual_attr(FileType::Directory, 0o755, 0, entry.mtime),
             },
             Node::Placeholder(content, mtime) => virtual_attr(FileType::RegularFile, 0o444, content.len() as u64, *mtime),
             Node::VolumeInfo => {
@@ -1852,12 +1905,13 @@ impl DriveFs {
                 reply.error(if gone { Errno::ENOENT } else { Errno::EACCES })
             }
             Reader::App => {
-                if let Some(opened) = s.placeholder_open(ino.0, &rel, flags, true) {
-                    return opened_placeholder(opened, reply);
-                }
+                // Everything from here may wait on Proton: the listing, then the download
                 let (state, tid) = (self.state.clone(), req.pid());
                 let _ = std::thread::Builder::new().name("hydrate".into()).spawn(move || {
-                    match state.shared_open(ino.0, tid, &rel, flags) {
+                    let opened = state
+                        .placeholder_open(ino.0, &rel, flags, true)
+                        .unwrap_or_else(|| state.shared_open(ino.0, tid, &rel, flags));
+                    match opened {
                         Ok(fh) => reply.opened(fh, FopenFlags::empty()),
                         Err(errno) => reply.error(errno),
                     }
@@ -1891,10 +1945,14 @@ impl Filesystem for DriveFs {
                 }
             }
         }
-        match s.resolve(&rel) {
+        let answer = move |s: &State| match s.resolve(&rel) {
             Some(node) => reply.entry(&TTL, &s.attr(s.ino_of(&rel), &node), Generation(0)),
             None => reply.error(Errno::ENOENT),
+        };
+        if s.listing_would_wait(&parent_rel) {
+            return s.on_worker("listing", answer);
         }
+        answer(s)
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -1906,20 +1964,23 @@ impl Filesystem for DriveFs {
                     return reply.attr(&TTL, &s.attr(ino.0, &Node::Local(meta)));
                 }
             }
-            // A Shared with me file: its size is the downloaded file's, and it stays read-only (#629)
             Some(Handle::Cached(file)) => {
-                if let Ok(meta) = file.metadata() {
-                    let mut attr = s.attr(ino.0, &Node::Local(meta));
-                    attr.perm = 0o444;
-                    return reply.attr(&TTL, &attr);
+                if let (Ok(meta), Some(rel)) = (file.metadata(), s.path_of(ino)) {
+                    return reply.attr(&TTL, &s.cached_attr(ino.0, &rel, &meta));
                 }
             }
             _ => {}
         }
-        match s.path_of(ino).and_then(|rel| s.resolve(&rel)) {
+        let Some(rel) = s.path_of(ino) else { return reply.error(Errno::ENOENT) };
+        let would_wait = rel.parent().is_some_and(|parent| s.listing_would_wait(parent));
+        let answer = move |s: &State| match s.resolve(&rel) {
             Some(node) => reply.attr(&TTL, &s.attr(ino.0, &node)),
             None => reply.error(Errno::ENOENT),
+        };
+        if would_wait {
+            return s.on_worker("listing", answer);
         }
+        answer(s)
     }
 
     fn setattr(
@@ -2459,29 +2520,10 @@ impl Filesystem for DriveFs {
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let s = &self.state;
         let Some(rel) = s.path_of(ino) else { return reply.error(Errno::ENOENT) };
-        let entries: Vec<(OsString, FileType)> = if s.is_trash_path(&rel) {
-            if !matches!(s.trash.node(&rel), Some(TrashNode::Root | TrashNode::Files | TrashNode::Info)) {
-                return reply.error(Errno::ENOTDIR);
-            }
-            let kind = |folder: bool| if folder { FileType::Directory } else { FileType::RegularFile };
-            s.trash.list(&rel).into_iter().map(|(name, folder)| (name, kind(folder))).collect()
-        } else {
-            let kind = |e: &Entry| if e.kind == Kind::Folder { FileType::Directory } else { FileType::RegularFile };
-            let listed = s.listing(&rel);
-            s.record_seen_dir(&rel, &listed.entries);
-            listed.entries.iter().map(|e| (e.name.clone(), kind(e))).collect()
-        };
-        let parent_ino = rel.parent().map_or(ROOT_INO, |p| s.ino_of(p));
-        let mut rows = vec![
-            DirRow { ino: ino.0, kind: FileType::Directory, name: ".".into() },
-            DirRow { ino: parent_ino, kind: FileType::Directory, name: "..".into() },
-        ];
-        let mut inodes = lock(&s.inodes);
-        for (name, kind) in entries {
-            rows.push(DirRow { ino: inodes.ino_of(&rel.join(&name)), kind, name });
+        if s.listing_would_wait(&rel) {
+            return s.on_worker("listing", move |s| s.open_dir(ino, rel, reply));
         }
-        drop(inodes);
-        reply.opened(s.add_handle(ino.0, Handle::Dir(Arc::new(rows))), FopenFlags::empty());
+        s.open_dir(ino, rel, reply)
     }
 
     fn readdir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
@@ -4049,8 +4091,10 @@ mod tests {
         let s = &g.drive.state;
         s.listing(Path::new(""));
         let perm = |rel: &str| s.attr(1, &s.resolve(Path::new(rel)).unwrap()).perm;
-        assert_eq!(perm("Shared with me"), 0o555);
-        assert_eq!(perm("Shared with me/Team"), 0o555);
+        // Folders keep their write bits: the kernel checks them (default_permissions) before the helper refuses with
+        // EROFS, and the unlinker's announcements of a new or gone share must get past that check
+        assert_eq!(perm("Shared with me"), 0o755);
+        assert_eq!(perm("Shared with me/Team"), 0o755);
         assert_eq!(perm("Shared with me/a.txt"), 0o444);
         assert_eq!(perm("Docs"), 0o755);
     }
@@ -4101,6 +4145,47 @@ mod tests {
             assert_eq!(s.shared_open(ino, 0, rel, libc::O_RDONLY).err(), Some(Errno::EIO), "{answered}");
         }
         assert!(backing_is_empty(&g));
+    }
+
+    #[test]
+    fn an_open_shared_file_shows_the_items_time_and_the_downloaded_size_read_only() {
+        let g = shared_drive("shared-attr", || r#"{"ok":true}"#.into());
+        let s = &g.drive.state;
+        s.listing(Path::new(""));
+        s.listing(Path::new("Shared with me")); // as the lookup before the open did
+        // The cache file's time is its last open (the daemon's sweep counts from it), never the item's
+        let meta = std::fs::metadata(g.root.join("shared-cache/abc-def")).unwrap();
+        let attr = s.cached_attr(7, Path::new("Shared with me/a.txt"), &meta);
+        assert_eq!((attr.size, attr.perm, attr.mtime), (12, 0o444, UNIX_EPOCH + Duration::from_millis(5)));
+        assert_eq!(attr.kind, FileType::RegularFile);
+    }
+
+    #[test]
+    fn a_shared_listing_not_at_hand_is_fetched_off_the_kernels_threads() {
+        let g = shared_drive("shared-off-thread", || r#"{"ok":true}"#.into());
+        let s = &g.drive.state;
+        assert!(!s.listing_would_wait(Path::new("")), "the top is My files' and the daemon's, never Proton's");
+        s.listing(Path::new(""));
+        assert!(s.listing_would_wait(Path::new("Shared with me")));
+        assert!(!s.listing_would_wait(Path::new("Docs")));
+        s.listing(Path::new("Shared with me"));
+        assert!(!s.listing_would_wait(Path::new("Shared with me")));
+    }
+
+    #[test]
+    fn a_shared_listing_the_daemon_failed_is_not_kept() {
+        let g = scripted("shared-failed", None, |line, _| {
+            if line.starts_with("GET /vfs/children?path= ") {
+                (200, r#"{"entries":[{"name":"Shared with me","type":"folder","size":0,"mtimeMs":5,"shared":true}]}"#.into())
+            } else {
+                (500, r#"{"error":"Proton is slow","code":"EIO"}"#.into())
+            }
+        });
+        let s = &g.drive.state;
+        s.listing(Path::new(""));
+        assert!(s.listing(Path::new("Shared with me")).entries.is_empty());
+        // Asked again at the next lookup, not shown empty for a second
+        assert!(s.cached_listing(Path::new("Shared with me")).is_none());
     }
 
     #[test]

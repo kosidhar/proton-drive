@@ -48,11 +48,13 @@ function fakeProton() {
         plans: [file('uid-q1', 'q1.txt', { activeRevision: { uid: 'rev-1', claimedSize: 12, claimedModificationTime: T } })],
     };
     const calls = { top: 0, folders: new Map<string, number>() };
-    const state = { fail: false };
+    // gate: while set, every call waits for it (Proton slow)
+    const state = { fail: false, gate: null as Promise<void> | null };
     const sdk = {
         async *iterateSharedWithMeNodeUids() {
             calls.top++;
             await Bun.sleep(1);
+            if (state.gate) await state.gate;
             if (state.fail) throw new Error('offline');
             for (const n of top) yield n.uid;
         },
@@ -63,6 +65,7 @@ function fakeProton() {
             const uid = typeof parent === 'string' ? parent : parent.uid;
             calls.folders.set(uid, (calls.folders.get(uid) ?? 0) + 1);
             await Bun.sleep(1);
+            if (state.gate) await state.gate;
             if (state.fail) throw new Error('offline');
             yield* children[uid] ?? [];
         },
@@ -87,6 +90,17 @@ function makeDrive(over: Partial<SharedDriveDeps> = {}, proton = fakeProton()) {
     });
     return { drive, clock, proton };
 }
+
+// Proton slow: a folder seen before answers at once, and an open or a change on the page waits for Proton
+const slow = (proton: ReturnType<typeof fakeProton>) => {
+    let open = () => {};
+    proton.state.gate = new Promise<void>((resolve) => (open = resolve));
+    return () => {
+        proton.state.gate = null;
+        open();
+    };
+};
+const waits = async <T>(p: Promise<T>) => (await Promise.race([p.then(() => false), Bun.sleep(50).then(() => true)]));
 
 describe('the Shared with me folder: names and listings (#629)', () => {
     test('the folder is named Shared with me, or numbered when the top level has that name', () => {
@@ -143,7 +157,35 @@ describe('the Shared with me folder: names and listings (#629)', () => {
         expect(proton.calls.top).toBe(1);
         clock.now += 2_000;
         await drive.children('');
+        await Bun.sleep(5);
         expect(proton.calls.top).toBe(2);
+    });
+
+    test('an expired listing answers at once while Proton is asked again; the next has what changed', async () => {
+        const { drive, clock, proton } = makeDrive();
+        await drive.children('');
+        clock.now += 61_000;
+        const release = slow(proton);
+        proton.top.push(file('n', 'New.txt', { membership: shared('04') }));
+        const now = drive.children('');
+        expect(await waits(now)).toBe(false);
+        expect((await now).map((e) => e.name)).not.toContain('New.txt');
+        release();
+        await Bun.sleep(10);
+        expect((await drive.children('')).map((e) => e.name)).toContain('New.txt');
+        expect(proton.calls.top).toBe(2);
+    });
+
+    test('after invalidate (a share accepted or left), the next listing waits for Proton', async () => {
+        const { drive, proton } = makeDrive();
+        await drive.children('');
+        drive.invalidate();
+        const release = slow(proton);
+        proton.top.push(file('n', 'New.txt', { membership: shared('04') }));
+        const next = drive.children('');
+        expect(await waits(next)).toBe(true);
+        release();
+        expect((await next).map((e) => e.name)).toContain('New.txt');
     });
 
     test('concurrent listings of one folder share one fetch', async () => {
@@ -257,6 +299,18 @@ describe('the Shared with me folder: opening files (#629)', () => {
         expect(readdirSync(cacheDir)).toEqual([cacheFileName('uid-q1', 'rev-2')]);
     });
 
+    test('an open after the listing expired waits for Proton, so it opens the current revision', async () => {
+        const { drive, proton, clock, cacheDir } = withCache();
+        await drive.hydrate('Team/Plans/q1.txt');
+        clock.now += 61_000;
+        const release = slow(proton);
+        proton.children.plans[0].activeRevision = { uid: 'rev-2', claimedSize: 12, claimedModificationTime: T };
+        const open = drive.hydrate('Team/Plans/q1.txt');
+        expect(await waits(open)).toBe(true);
+        release();
+        expect((await open).path).toBe(join(cacheDir, cacheFileName('uid-q1', 'rev-2')));
+    });
+
     test('a folder, the top, a Doc, or a blocked app is refused', async () => {
         const { drive, counter } = withCache({ blockedApps: () => ['blocked-app'] });
         await expect(drive.hydrate('Team')).rejects.toMatchObject({ code: 'EISDIR' });
@@ -303,6 +357,20 @@ describe('the Shared with me folder: opening files (#629)', () => {
 
         await drive.clearCache();
         expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+    });
+
+    test("a download counts as an open: the sweep keeps it, whatever the item's own time", async () => {
+        // The real download gives the file the item's time in Proton, which may be years ago
+        const { drive, cacheDir } = withCache({
+            fetchFile: async (_node, toPath) => {
+                writeFileSync(toPath, 'hello world\n');
+                utimesSync(toPath, new Date('2024-01-01'), new Date('2024-01-01'));
+            },
+        });
+        const { path } = await drive.hydrate('Team/Plans/q1.txt');
+        await drive.sweep();
+        expect(existsSync(path)).toBe(true);
+        expect(readdirSync(cacheDir)).toHaveLength(1);
     });
 
     test('a sweep with no cache folder does nothing', async () => {

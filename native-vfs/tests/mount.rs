@@ -74,6 +74,8 @@ struct Fake {
     fail_children: AtomicBool,
     /// Open GET /fm/events subscribers; each receives NDJSON lines to send as HTTP chunks (#408)
     events: Mutex<Vec<mpsc::Sender<String>>>,
+    /// Folders whose listing takes this long, as one of the Shared with me folder fetched live from Proton (#629)
+    slow_listings: HashMap<String, Duration>,
 }
 
 impl Fake {
@@ -88,7 +90,13 @@ impl Fake {
             delete_delay: Duration::ZERO,
             fail_children: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
+            slow_listings: HashMap::new(),
         }
+    }
+
+    fn slow_listing(mut self, path: &str, delay: Duration) -> Fake {
+        self.slow_listings.insert(path.to_string(), delay);
+        self
     }
 
     fn slow_deletes(mut self, delay: Duration) -> Fake {
@@ -293,6 +301,9 @@ fn serve(mut stream: UnixStream, backing: &Path, mountpoint: &Path, fake: &Fake,
                 (500, json!({ "error": "Daemon busy" }))
             } else {
                 let path = query.strip_prefix("path=").map(query_decode).unwrap_or_default();
+                if let Some(delay) = fake.slow_listings.get(&path) {
+                    thread::sleep(*delay);
+                }
                 (200, json!({ "entries": fake.children.lock().unwrap().get(&path).cloned().unwrap_or_default() }))
             }
         }
@@ -2108,6 +2119,93 @@ fn watchers_hear_an_unhidden_folder_and_remote_file_appear() {
     assert_eq!(ls(&h.mountpoint), [".xdg-volume-info", "Restored", "cloud.txt"]);
     assert!(!h.backing.join("Restored").exists(), "announcing online-only folder must not create backing dir");
     assert!(!h.backing.join("cloud.txt").exists(), "announcing online-only file must not create backing file");
+}
+
+// #629: the read-only Shared with me folder. An item shared while a window shows the folder appears in it, as a new item
+// of My files does: the helper's announcement gets past the kernel's permission check. Yet nothing can be made there, and
+// nothing reaches the backing store.
+#[test]
+fn watchers_of_the_shared_folder_hear_a_new_share_and_nothing_can_be_made_there() {
+    if !enabled() {
+        return;
+    }
+    let shared = |mut entry: Value| {
+        entry["shared"] = json!(true);
+        entry
+    };
+    let mut h = Harness::new();
+    h.start_daemon(HashMap::from([("", vec![shared(folder("Shared with me"))]), ("Shared with me", vec![])]));
+    h.mount();
+    until("the helper subscribing to /fm/events", || h.daemon().event_subscribers() > 0);
+    let dir = h.mountpoint.join("Shared with me");
+    assert!(ls(&dir).is_empty());
+
+    let mut watch = Inotify::new();
+    watch.watch(&dir);
+    h.daemon().set_children("Shared with me", vec![shared(folder("Team")), shared(file("a.txt", 3))]);
+    let root = h.mountpoint.display().to_string();
+    h.daemon().send_event(json!({
+        "type": "changed",
+        "paths": [format!("{root}/Shared with me")],
+        "subtrees": [format!("{root}/Shared with me")],
+    }));
+    for name in ["Team", "a.txt"] {
+        assert!(
+            watch.hears(&dir, libc::IN_CREATE, name, Duration::from_secs(5)),
+            "a window on Shared with me must hear {name} appear: {:?} (stderr: {})",
+            watch.heard,
+            h.stderr()
+        );
+    }
+
+    let refused = |result: std::io::Result<()>| result.unwrap_err().raw_os_error();
+    assert_eq!(refused(std::fs::create_dir(dir.join("new"))), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::write(dir.join("new.txt"), b"x")), Some(libc::EROFS));
+    assert_eq!(refused(std::fs::create_dir(dir.join("Team/new"))), Some(libc::EROFS));
+    assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
+}
+
+// #629: listings in the Shared with me folder are live from Proton, and may be slow. The helper has a few threads for
+// the kernel's requests: a window per shared folder listed at once must not take them all, and hold up My files.
+#[test]
+fn slow_shared_listings_never_hold_up_my_files() {
+    if !enabled() {
+        return;
+    }
+    let shared = |mut entry: Value| {
+        entry["shared"] = json!(true);
+        entry
+    };
+    let names = ["A", "B", "C", "D", "E", "F"];
+    let mut fake = Fake::new(HashMap::from([
+        ("", vec![shared(folder("Shared with me"))]),
+        ("Shared with me", names.iter().map(|n| shared(folder(n))).collect()),
+    ]));
+    for name in names {
+        fake = fake.slow_listing(&format!("Shared with me/{name}"), Duration::from_secs(3));
+    }
+    let mut h = Harness::new();
+    h.start_fake(fake);
+    h.mount();
+    let dir = h.mountpoint.join("Shared with me");
+    assert_eq!(ls(&dir), names);
+    std::fs::write(h.backing.join("mine.txt"), b"mine").unwrap();
+
+    let listers: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let folder = dir.join(name);
+            thread::spawn(move || std::fs::read_dir(&folder).map(|entries| entries.count()))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    assert_eq!(std::fs::read(h.mountpoint.join("mine.txt")).unwrap(), b"mine");
+    let took = started.elapsed();
+    for lister in listers {
+        assert_eq!(lister.join().unwrap().unwrap(), 0);
+    }
+    assert!(took < Duration::from_secs(1), "My files waited {took:?} on the shared folder's listings");
 }
 
 // #408: emblem/state-only events (such as sync status updates) must not emit spurious IN_CREATE or IN_DELETE.

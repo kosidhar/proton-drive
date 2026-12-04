@@ -90,6 +90,8 @@ interface Item {
 interface Listing {
     at: number;
     items: Map<string, Item>;
+    // Dropped by invalidate (a share accepted or left): the next ask waits for Proton
+    invalid: boolean;
 }
 
 const TOP = 'top';
@@ -167,17 +169,14 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         return folderItems(await Array.fromAsync(sdk.iterateFolderChildren(uid)), uid);
     }
 
-    // A folder's items: from memory for a minute, else from Proton, one fetch at a time; when Proton fails, the last
-    // good listing of this run
-    async function itemsOf(uid: string): Promise<Map<string, Item>> {
-        const kept = listings.get(uid);
-        if (kept && deps.now() - kept.at < LISTING_TTL_MS) return kept.items;
+    // A folder's items from Proton, one fetch at a time; when Proton fails, the last good listing of this run
+    function refresh(uid: string): Promise<Map<string, Item>> {
         const running = fetching.get(uid);
         if (running) return running;
         const started = generation;
         const pending = fetchItems(uid)
             .then((items) => {
-                listings.set(uid, { at: started === generation ? deps.now() : Number.NEGATIVE_INFINITY, items });
+                listings.set(uid, { at: deps.now(), items, invalid: started !== generation });
                 return items;
             })
             .catch((e: unknown) => {
@@ -193,6 +192,21 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         return pending;
     }
 
+    // A folder's items: from memory for a minute. Once older, a listing answers at once while Proton is asked again in
+    // the background, so a folder seen before never waits on Proton; but `fresh` (an open, which must get the current
+    // revision) and an invalidated listing wait for it
+    async function itemsOf(uid: string, fresh: boolean): Promise<Map<string, Item>> {
+        const kept = listings.get(uid);
+        const usable = kept && !kept.invalid ? kept : null;
+        if (usable && deps.now() - usable.at < LISTING_TTL_MS) return usable.items;
+        const pending = refresh(uid);
+        if (usable && !fresh) {
+            pending.catch(() => {}); // logged in refresh
+            return usable.items;
+        }
+        return pending;
+    }
+
     function partsOf(rel: string): string[] {
         if (rel === '') return [];
         const parts = rel.split('/');
@@ -201,12 +215,12 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     }
 
     // The item at a path (null for the top), walking down from the top
-    async function itemAt(parts: string[]): Promise<Item | null> {
+    async function itemAt(parts: string[], fresh: boolean): Promise<Item | null> {
         let uid = TOP;
         let item: Item | null = null;
         for (const part of parts) {
             if (item && item.entry.type !== 'folder') throw new DriveOpError('ENOTDIR', 'Not a folder');
-            item = (await itemsOf(uid)).get(part) ?? null;
+            item = (await itemsOf(uid, fresh)).get(part) ?? null;
             if (!item) throw new DriveOpError('ENOENT', 'Not in Shared with me');
             uid = item.node.uid;
         }
@@ -219,11 +233,12 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         const target = path.join(cacheDir, name);
         await mkdir(cacheDir, { recursive: true, mode: 0o700 });
         await chmod(cacheDir, 0o700);
+        // An open is a use: the sweep counts 30 days from the last one, by the file's time (the helper shows the item's
+        // own time, never the cache file's)
+        const used = () => utimes(target, deps.now() / 1000, deps.now() / 1000);
         try {
             if ((await lstat(target)).isFile()) {
-                // An open is a use: the sweep counts 30 days from the last one
-                const now = deps.now() / 1000;
-                await utimes(target, now, now);
+                await used();
                 return { path: target };
             }
         } catch {
@@ -236,6 +251,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         try {
             await deps.fetchFile(node, temp);
             await rename(temp, target);
+            // A download is the first use: it came with the item's time in Proton, which may be years ago
+            await used();
         } catch (e) {
             await rm(temp, { force: true }).catch(() => {});
             deps.logger.warn(`Shared with me: a download failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -251,16 +268,16 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
 
     return {
         async children(rel) {
-            const item = await itemAt(partsOf(rel));
+            const item = await itemAt(partsOf(rel), false);
             if (item && item.entry.type !== 'folder') throw new DriveOpError('ENOTDIR', 'Not a folder');
-            const items = await itemsOf(item ? item.node.uid : TOP);
+            const items = await itemsOf(item ? item.node.uid : TOP, false);
             return [...items.values()].map((i) => i.entry).sort(byName);
         },
 
         async hydrate(rel, opener) {
             // An app the user blocked is refused first, quietly, as in My files
             if (opener !== undefined && deps.blockedApps().includes(opener)) throw new DriveOpError('EACCES', `Blocked: ${opener}`);
-            const item = await itemAt(partsOf(rel));
+            const item = await itemAt(partsOf(rel), true);
             if (!item || item.entry.type === 'folder') throw new DriveOpError('EISDIR', 'Not a file');
             if (item.entry.placeholder) throw new DriveOpError('EPERM', 'A Proton Doc or Sheet opens in the browser');
             const revision = item.node.activeRevision;
@@ -276,7 +293,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         invalidate() {
             generation++;
             fetching.clear();
-            for (const listing of listings.values()) listing.at = Number.NEGATIVE_INFINITY;
+            for (const listing of listings.values()) listing.invalid = true;
         },
 
         async clearCache() {
