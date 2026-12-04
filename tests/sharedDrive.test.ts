@@ -50,22 +50,27 @@ function fakeProton() {
     const calls = { top: 0, folders: new Map<string, number>() };
     // gate: while set, every call waits for it (Proton slow)
     const state = { fail: false, gate: null as Promise<void> | null };
+    // Each call answers with what was shared, and waits for the gate that was set, when it began
+    const seen = new Map<string, any>();
     const sdk = {
         async *iterateSharedWithMeNodeUids() {
             calls.top++;
+            const gate = state.gate;
+            const uids = top.map((n) => (seen.set(n.uid, n), n.uid));
             await Bun.sleep(1);
-            if (state.gate) await state.gate;
+            if (gate) await gate;
             if (state.fail) throw new Error('offline');
-            for (const n of top) yield n.uid;
+            yield* uids;
         },
         async *iterateNodes(uids: string[]) {
-            for (const uid of uids) yield top.find((n) => n.uid === uid) ?? { missingUid: uid };
+            for (const uid of uids) yield top.find((n) => n.uid === uid) ?? seen.get(uid) ?? { missingUid: uid };
         },
         async *iterateFolderChildren(parent: string | { uid: string }) {
             const uid = typeof parent === 'string' ? parent : parent.uid;
             calls.folders.set(uid, (calls.folders.get(uid) ?? 0) + 1);
+            const gate = state.gate;
             await Bun.sleep(1);
-            if (state.gate) await state.gate;
+            if (gate) await gate;
             if (state.fail) throw new Error('offline');
             yield* children[uid] ?? [];
         },
@@ -230,6 +235,25 @@ describe('the Shared with me folder: names and listings (#629)', () => {
         await during;
         await drive.children('');
         expect(proton.calls.top).toBe(4);
+    });
+
+    test('a fetch that ends late never replaces a listing from a fetch that began after it (#631)', async () => {
+        const { drive, clock, proton } = makeDrive();
+        const release = slow(proton);
+        const old = drive.children(''); // began while Team was shared
+        for (let i = 0; i < 100 && proton.calls.top < 1; i++) await Promise.resolve();
+        drive.invalidate(); // the owner left Team
+        proton.top.splice(proton.top.findIndex((n) => n.uid === 'team'), 1);
+        proton.state.gate = null;
+        expect((await drive.children('')).map((e) => e.name)).not.toContain('Team');
+        release();
+        await old;
+
+        clock.now += 61_000;
+        proton.state.fail = true;
+        expect((await drive.children('')).map((e) => e.name)).not.toContain('Team');
+        await Bun.sleep(5);
+        expect((await drive.children('')).map((e) => e.name)).not.toContain('Team');
     });
 });
 
