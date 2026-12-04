@@ -323,6 +323,9 @@ struct SyncSettings {
     /// Proton Drive starts at login (#92); on unless the daemon says otherwise (an older daemon doesn't say)
     #[serde(default = "on")]
     start_at_login: bool,
+    /// The virtual drive shows the Shared with me folder (#638); on unless the daemon says otherwise
+    #[serde(default = "on")]
+    shared_in_drive: bool,
 }
 
 fn on() -> bool {
@@ -1729,6 +1732,7 @@ struct ProtonDriveNativeApp {
     edit_conflict_strategy: String,
     edit_notifications: bool,
     edit_start_at_login: bool,
+    edit_shared_in_drive: bool,
 
     /// Screenshot-only: `--drive-status` and `--drive-move`, laid over every status from the daemon
     fake_drive: Option<(String, Option<String>)>,
@@ -1841,6 +1845,7 @@ impl ProtonDriveNativeApp {
         };
         let edit_notifications = initial_status.settings.notifications_enabled;
         let edit_start_at_login = initial_status.settings.start_at_login;
+        let edit_shared_in_drive = initial_status.settings.shared_in_drive;
         let ignore_patterns_text = initial_status.settings.ignore_patterns.join("\n");
         let loaded_settings = initial_status.settings.clone();
         let attention = home::attention_items(&initial_status, &[], &[]);
@@ -1895,6 +1900,7 @@ impl ProtonDriveNativeApp {
             edit_conflict_strategy,
             edit_notifications,
             edit_start_at_login,
+            edit_shared_in_drive,
             fake_drive: None,
             fake_files_missing: false,
             fake_attention: None,
@@ -2046,6 +2052,9 @@ impl ProtonDriveNativeApp {
         if !self.is_pending("startAtLogin") {
             self.edit_start_at_login = settings.start_at_login;
         }
+        if !self.is_pending("sharedInDrive") {
+            self.edit_shared_in_drive = settings.shared_in_drive;
+        }
         let typed = parse_ignore_patterns(&self.ignore_patterns_text)
             != parse_ignore_patterns(&self.loaded_settings.ignore_patterns.join("\n"));
         if !self.is_pending("ignorePatterns") && !typed {
@@ -2130,6 +2139,7 @@ impl ProtonDriveNativeApp {
                         "conflictStrategy" => self.edit_conflict_strategy = held.conflict_strategy,
                         "notificationsEnabled" => self.edit_notifications = held.notifications_enabled,
                         "startAtLogin" => self.edit_start_at_login = held.start_at_login,
+                        "sharedInDrive" => self.edit_shared_in_drive = held.shared_in_drive,
                         _ => {}
                     }
                     self.setting_notes.insert(sent.key.clone(), note(Notice::error(&why), None));
@@ -3398,6 +3408,22 @@ impl ProtonDriveNativeApp {
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(RichText::new(error).size(12.5).color(DANGER_TEXT())).wrap());
             }
+            // The drive's read-only Shared with me folder, which some people won't want (#638)
+            if vfs.mode == "virtual" {
+                ui.add_space(settings::ROW_GAP);
+                let note = self.setting_note("sharedInDrive");
+                if settings::switch_row_noted(
+                    ui,
+                    "Show Shared with me in the drive",
+                    None,
+                    Some("Files and folders others share with you, read-only, in a folder at the top of the drive."),
+                    self.edit_shared_in_drive,
+                    note.as_ref(),
+                ) {
+                    self.edit_shared_in_drive = !self.edit_shared_in_drive;
+                    self.apply_setting("sharedInDrive", serde_json::Value::from(self.edit_shared_in_drive));
+                }
+            }
             if clicked {
                 if on {
                     self.pending_confirm = Some(PendingConfirm::VirtualDriveOff);
@@ -3581,6 +3607,7 @@ impl ProtonDriveNativeApp {
         let now = Instant::now();
         let (strategy, notifications, login) =
             (self.edit_conflict_strategy == held.conflict_strategy, self.edit_notifications == held.notifications_enabled, self.edit_start_at_login == held.start_at_login);
+        let shared = self.edit_shared_in_drive == held.shared_in_drive;
         let pending: Vec<String> = self.pending_settings.iter().map(|p| p.key.clone()).collect();
         self.setting_notes.retain(|key, note| {
             if !note.notice.error || note.until.is_some() || pending.contains(key) {
@@ -3591,6 +3618,7 @@ impl ProtonDriveNativeApp {
                 "conflictStrategy" => strategy && old,
                 "notificationsEnabled" => notifications && old,
                 "startAtLogin" => login && old,
+                "sharedInDrive" => shared && old,
                 "ignorePatterns" => text == stored,
                 _ => false,
             };
@@ -6177,6 +6205,7 @@ mod tests {
                 edit_conflict_strategy: "keep-both".into(),
                 edit_notifications: false,
                 edit_start_at_login: true,
+                edit_shared_in_drive: true,
                 fake_drive: None,
                 fake_files_missing: false,
                 fake_attention: None,
@@ -9201,6 +9230,7 @@ mod tests {
             ignore_patterns: vec![".git".into(), "*.part".into()],
             blocked_apps: Vec::new(),
             start_at_login: true,
+            shared_in_drive: true,
         }
     }
 
@@ -9212,6 +9242,16 @@ mod tests {
         assert!(older.start_at_login);
         let off: SyncSettings = serde_json::from_value(serde_json::json!({ "startAtLogin": false })).unwrap();
         assert!(!off.start_at_login);
+    }
+
+    // #638: the drive shows Shared with me unless turned off, and from a daemon that doesn't say
+    #[test]
+    fn shared_in_drive_reads_as_on_unless_said_otherwise() {
+        assert!(loaded_settings().shared_in_drive);
+        let older: SyncSettings = serde_json::from_value(serde_json::json!({ "syncDir": "/home/u/ProtonDrive" })).unwrap();
+        assert!(older.shared_in_drive);
+        let off: SyncSettings = serde_json::from_value(serde_json::json!({ "sharedInDrive": false })).unwrap();
+        assert!(!off.shared_in_drive);
     }
 
     #[test]

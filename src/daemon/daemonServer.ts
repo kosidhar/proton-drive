@@ -633,6 +633,11 @@ export async function startSyncDaemon(options: {
                 ),
                 sharedDrive,
                 localTopNames,
+                // Hidden: what was downloaded from it goes, as nothing opens from it any more (#638)
+                onSharedInDriveChanged: (on) => {
+                    if (!on) void sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
+                    refreshShared();
+                },
                 shareSignedIn: () => runtime.auth.isLoggedIn(),
                 shareLog: (line) => runtime.logger.error(line),
                 // The drive's size (#181): what the account uses of its storage, from what the app shows (asked of the

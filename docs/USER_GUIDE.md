@@ -132,11 +132,12 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   (`Shared with me (1)` if your own files already have an item of that name). It is read-only, whatever access you
   were given: browse it, and open a file to download it, but nothing there can be changed, added or removed. Opened
   files are kept in `~/.local/share/proton-drive-ubuntu/shared-cache/`, never in your own files, until you sign out or
-  don't open them for 30 days. Docs and Sheets open in the browser, as yours do.
+  don't open them for 30 days. Docs and Sheets open in the browser, as yours do. To hide the folder, turn off
+  **Show Shared with me in the drive** in Settings; that also removes the files opened from it.
 - **Activity:** what was synced, with a search.
 - **Settings:**
   - your account;
-  - the drive's location and the virtual-drive switch;
+  - the drive's location, the virtual-drive switch, and whether the drive shows Shared with me;
   - blocked apps, and what's hidden from this computer;
   - **Start Proton Drive when I log in**.
 

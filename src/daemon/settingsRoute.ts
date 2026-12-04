@@ -12,6 +12,8 @@ export interface SettingsRouteDeps {
     engine: Pick<ProtonDriveSyncEngine, 'reconcileNow'>;
     // Puts the login entry in place or removes it, as startAtLogin asks (#92)
     applyStartAtLogin?: (on: boolean) => void;
+    // The drive shows its Shared with me folder, or stops (#638): told once the setting changed
+    onSharedInDriveChanged?: (on: boolean) => void;
 }
 
 // What changing the folder and the switch answers: the folder refused or its move
@@ -85,6 +87,8 @@ export async function driveSettings(change: SettingsChange, deps: SettingsRouteD
                 throw new Error(`Couldn't change starting at login: ${messageOf(error)}`, { cause: error });
             }
         }
+        const { sharedInDrive } = stateDb.getSettings();
+        if (sharedInDrive !== prev.sharedInDrive) deps.onSharedInDriveChanged?.(sharedInDrive);
         if (JSON.stringify(prev.ignorePatterns) !== JSON.stringify(stateDb.getSettings().ignorePatterns)) {
             void engine.reconcileNow();
         }
