@@ -55,6 +55,32 @@ NOT_RUNNING = "Proton Drive isn't running"
 UNKNOWN = object()  # a state not fetched yet (None is "no emblem": a local item matching an ignore pattern)
 
 
+SHARED_FOLDER_ICON = "folder-publicshare"  # the home folder's Public folder
+
+
+class GioFolderIcons:
+    """The custom icon Files shows for a folder, kept in GNOME's metadata store, never in the folder itself."""
+
+    KEY = "metadata::custom-icon-name"
+
+    def get(self, path):
+        try:
+            info = Gio.File.new_for_path(path).query_info(self.KEY, Gio.FileQueryInfoFlags.NONE, None)
+            return info.get_attribute_string(self.KEY)
+        except GLib.Error:
+            return None
+
+    def set(self, path, name):
+        try:
+            location = Gio.File.new_for_path(path)
+            if name is None:
+                location.set_attribute(self.KEY, Gio.FileAttributeType.INVALID, None, Gio.FileQueryInfoFlags.NONE, None)
+            else:
+                location.set_attribute_string(self.KEY, name, Gio.FileQueryInfoFlags.NONE, None)
+        except GLib.Error:
+            pass  # no metadata store (gvfsd-metadata not running): the folder keeps the usual icon
+
+
 def read_only(state):
     """Whether a state from /fm/states is of something shared with the user (#648)."""
     return isinstance(state, dict) and state.get("readOnly") is True
@@ -513,8 +539,10 @@ class ProtonDriveFiles:
     whose folder's states aren't known yet is answered with no emblem, and gets it when they arrive: add_emblem works
     on a file at any time."""
 
-    def __init__(self, request, run, notify, clock=time.monotonic, later=None, copy=None, lookup=None):
+    def __init__(self, request, run, notify, clock=time.monotonic, later=None, copy=None, lookup=None, folder_icons=None):
         self.request = request
+        self.folder_icons = folder_icons or GioFolderIcons()
+        self.icons_checked = {}  # top-level path -> the shared folder's name when its icon was last checked
         self.copy = copy or (lambda text: (_ for _ in ()).throw(RuntimeError("no clipboard")))
         self.run = run
         self.notify = notify
@@ -611,7 +639,7 @@ class ProtonDriveFiles:
                 self.later(lambda: [self.invalidate(file) for file in files], min(2 ** failures, 60))
                 return
             self.fetch_failures.pop(folder, None)
-            entry = {"self": result.get("self"), "children": result.get("children") or {}}
+            entry = {"self": result.get("self"), "children": result.get("children") or {}, "sharedFolder": result.get("sharedFolder")}
             if generation == self.generation:
                 self.cache.put(folder, result, self.clock())
             for file in files:
@@ -620,6 +648,9 @@ class ProtonDriveFiles:
         self.run(lambda: self.request("GET", query, None, STATES_READ_TIMEOUT), done)
 
     def apply(self, file, path, entry):
+        rel = rel_to_root(self.root, path)
+        if rel and "/" not in rel:
+            self.mark_shared_folder(path, entry.get("sharedFolder"))
         if path in self.busy:
             file.add_emblem(SYNCING_EMBLEM)
             return
@@ -637,6 +668,18 @@ class ProtonDriveFiles:
 
     def menu_root(self):
         return self.root or FALLBACK_ROOT
+
+    def mark_shared_folder(self, path, shared):
+        """The drive's Shared with me folder shows the Public folder's icon; no other top-level item keeps it (#651)."""
+        if path in self.icons_checked and self.icons_checked[path] == shared:
+            return
+        self.icons_checked[path] = shared
+        current = self.folder_icons.get(path)
+        if os.path.basename(path) == shared:
+            if current != SHARED_FOLDER_ICON:
+                self.folder_icons.set(path, SHARED_FOLDER_ICON)
+        elif current == SHARED_FOLDER_ICON:
+            self.folder_icons.set(path, None)
 
     def selection(self, paths):
         """'outside' when anything selected is outside the drive (no menu), 'drive' when it holds the drive itself or a

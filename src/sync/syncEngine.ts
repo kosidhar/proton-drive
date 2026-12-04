@@ -9568,6 +9568,8 @@ export interface ItemState {
 export interface FolderStates {
     self: ItemState | null; // null for the root
     children: Record<string, ItemState | null>; // null: no emblem (a local item matching an ignore pattern)
+    // At the top: the drive's Shared with me folder, which Files shows with the Public folder's icon (#651)
+    sharedFolder?: string;
 }
 
 const TRANSFER_RANK: Record<string, number> = { syncing: 1, error: 2, conflict: 3 };
