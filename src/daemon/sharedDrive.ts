@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readdir, rename, rm, utimes } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, rename, rm, rmdir, utimes } from 'node:fs/promises';
 import path from 'node:path';
 
 import { NodeType, type Logger, type NodeEntity, type ProtonDriveClient } from '@protontech/drive-sdk';
@@ -14,6 +14,14 @@ import { downloadNames, TEMP_PREFIX, type SharedWithMeService } from './sharedWi
 // The virtual drive's read-only Shared with me folder (#629): what others share with the owner, as the Shared with me
 // page lists it, listed live from Proton and kept in memory for a minute. Nothing here touches the sync: no index, no
 // record, nothing in the backing store. Opened files are downloaded into a cache of their own.
+
+// Where opened shared files are kept: never inside the backing store or the sync folder
+export const sharedCacheDir = (appDir: string) => path.join(appDir, 'shared-cache');
+
+// What was shared with an account leaves this computer at every sign-in and sign-out, the CLI's too (#630)
+export async function forgetSharedCache(appDir: string): Promise<void> {
+    await rm(sharedCacheDir(appDir), { recursive: true, force: true });
+}
 
 export const SHARED_ROOT_NAME = 'Shared with me';
 const LISTING_TTL_MS = 60_000;
@@ -164,6 +172,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     // Bumped by invalidate: a fetch that began before it is kept only as a fallback, never as fresh
     let generation = 0;
     let fetches = 0;
+    // Bumped by clearCache (an account change): a listing or download of the account before it is dropped (#630)
+    let epoch = 0;
     // The downloads under way, by cache file name
     const downloading = new Map<string, Promise<{ path: string }>>();
 
@@ -178,8 +188,10 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         if (running) return running;
         const started = generation;
         const seq = ++fetches;
+        const born = epoch;
         const pending = fetchItems(uid)
             .then((items) => {
+                if (born !== epoch) return items;
                 const kept = listings.get(uid);
                 if (kept && kept.seq > seq) return kept.items;
                 listings.set(uid, { at: deps.now(), items, invalid: started !== generation, seq });
@@ -237,6 +249,15 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         const { cacheDir } = deps;
         const name = cacheFileName(node.uid, revisionUid);
         const target = path.join(cacheDir, name);
+        const born = epoch;
+        // Signed out or in since it began: what it wrote goes, and the folder too if it made it again (a new account's
+        // files keep it)
+        const dropIfStale = async () => {
+            if (born === epoch) return;
+            await rm(target, { force: true }).catch(() => {});
+            await rmdir(cacheDir).catch(() => {});
+            throw new DriveOpError('EIO', 'Signed out while the file was downloading');
+        };
         await mkdir(cacheDir, { recursive: true, mode: 0o700 });
         await chmod(cacheDir, 0o700);
         // An open is a use: the sweep counts 30 days from the last one, by the file's time (the helper shows the item's
@@ -257,10 +278,12 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         try {
             await deps.fetchFile(node, temp);
             await rename(temp, target);
+            await dropIfStale();
             // A download is the first use: it came with the item's time in Proton, which may be years ago
             await used();
         } catch (e) {
             await rm(temp, { force: true }).catch(() => {});
+            if (born !== epoch) await rmdir(cacheDir).catch(() => {});
             deps.logger.warn(`Shared with me: a download failed: ${e instanceof Error ? e.message : String(e)}`);
             throw e instanceof DriveOpError ? e : new DriveOpError('EIO', "Proton Drive couldn't download the file", { cause: e });
         }
@@ -291,7 +314,9 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             const name = cacheFileName(item.node.uid, revision.uid);
             const running = downloading.get(name);
             if (running) return running;
-            const pending = download(item.node, revision.uid, item.entry.size).finally(() => downloading.delete(name));
+            const pending: Promise<{ path: string }> = download(item.node, revision.uid, item.entry.size).finally(() => {
+                if (downloading.get(name) === pending) downloading.delete(name);
+            });
             downloading.set(name, pending);
             return pending;
         },
@@ -303,6 +328,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         },
 
         async clearCache() {
+            epoch++;
+            downloading.clear();
             generation++;
             fetching.clear();
             listings.clear();
