@@ -19,8 +19,12 @@ function makeFake(rejectWith?: string) {
     // Options only when given: a call without them is exactly the one before the option existed (#296)
     const calls: Array<[string, AvailabilityAction] | [string, AvailabilityAction, { keepPinned?: boolean }]> = [];
     const driveCalls: unknown[][] = [];
+    const touched: string[] = [];
     const engine = {
         calls,
+        touched,
+        statesAsked: [] as string[],
+        stateEvents: { touch: (rel: string) => void touched.push(rel) },
         async setAvailability(relPath: string, action: AvailabilityAction, ...opts: [{ keepPinned?: boolean }?]): Promise<AvailabilityResult> {
             calls.push(opts.length === 0 ? [relPath, action] : [relPath, action, opts[0]!]);
             if (rejectWith) throw new Error(rejectWith);
@@ -933,7 +937,13 @@ describe('the Shared with me folder in the drive (#629)', () => {
             },
             invalidate() {},
             async clearCache() {},
-            async sweep() {},
+            async sweep() {
+                return 0;
+            },
+            states(rel) {
+                calls.push(['states', rel]);
+                return rel === 'Team' ? { self: null, children: { 'a.txt': { availability: 'downloaded', transfer: null } } } : null;
+            },
             async topNames() {
                 return new Map();
             },
@@ -954,6 +964,11 @@ describe('the Shared with me folder in the drive (#629)', () => {
             engine: engine as never,
             shareSignedIn: () => opts.signedIn ?? true,
             ...(shared ? { sharedDrive: shared, localTopNames: () => opts.localTop ?? [], sharedInDrive: () => opts.shown ?? true } : {}),
+            fileManager: {
+                root: () => ({ syncDir: '/home/u/ProtonDrive', mode: 'virtual', mounted: true }),
+                states: (rel: string) => (engine.statesAsked.push(rel), { self: null, children: {} }),
+                events: { subscribe: () => () => {} },
+            },
         });
         cleanups.push(() => server.stop());
         return { socketPath, engine };
@@ -1007,6 +1022,20 @@ describe('the Shared with me folder in the drive (#629)', () => {
         expect(await res.json()).toEqual({ ok: true, path: '/cache/abc-def' });
         expect(calls).toEqual([['hydrate', 'Team/a.txt', 'gedit']]);
         expect(engine.driveCalls).toEqual([['children', '']]); // only to find the folder's name
+        expect(engine.touched).toEqual(['Shared with me/Team/a.txt']); // its status icon changes (#637)
+    });
+
+    test("the file managers' status icons in the folder come from its service, and My files' from the engine (#637)", async () => {
+        const { drive, calls } = fakeShared();
+        const { socketPath, engine } = await startWith({ shared: drive });
+        const states = (folder: string) => call(socketPath, `/fm/states?path=${encodeURIComponent(`/home/u/ProtonDrive/${folder}`)}`);
+        const team = await states('Shared with me/Team');
+        expect(team.status).toBe(200);
+        expect(((await team.json()) as { children: unknown }).children).toEqual({ 'a.txt': { availability: 'downloaded', transfer: null } });
+        expect((await states('Shared with me/Elsewhere')).status).toBe(404);
+        await states('Docs');
+        expect(calls).toEqual([['states', 'Team'], ['states', 'Elsewhere']]);
+        expect(engine.statesAsked).toEqual(['Docs']);
     });
 
     test('a rename into, out of or within it, a delete and a truncate answer EROFS, and the engine is never asked', async () => {

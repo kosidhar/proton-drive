@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, rename, rm, rmdir, utimes } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -8,7 +9,7 @@ import { remoteNameProblem, syncableName } from '../sdk/node';
 import { loadSharedWithMe } from '../sdk/paths';
 import { docRecordOf, placeholderContent, placeholderName } from '../sync/docNodes';
 import { DriveOpError, type VfsEntry } from '../sync/driveOps';
-import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
+import { LOCAL_RESERVE_BYTES, type FolderStates, type ItemState } from '../sync/syncEngine';
 import { downloadNames, TEMP_PREFIX, type SharedWithMeService } from './sharedWithMe';
 
 // The virtual drive's read-only Shared with me folder (#629): what others share with the owner, as the Shared with me
@@ -104,7 +105,11 @@ export interface SharedDrive {
     // Empties the cache and forgets every listing (sign-out)
     clearCache(): Promise<void>;
     // Removes cached files not opened for 30 days, and temps a stopped download left
-    sweep(): Promise<void>;
+    // Answers how many cached files it removed
+    sweep(): Promise<number>;
+    // The file managers' status icons for a folder (its path in the folder, '' for the folder itself), from the
+    // listings in memory only: null for a folder not listed yet (#637)
+    states(rel: string): FolderStates | null;
     // Each top item's name in the folder, by node uid (#636)
     topNames(): Promise<Map<string, string>>;
 }
@@ -365,17 +370,46 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         // temps of a running download then
         async sweep() {
             const cutoff = deps.now() - UNUSED_MS;
+            let removed = 0;
             for (const name of await readdir(deps.cacheDir).catch(() => [] as string[])) {
                 const full = path.join(deps.cacheDir, name);
                 try {
                     const stat = await lstat(full);
                     if (!stat.isFile()) continue;
-                    const stale = name.startsWith(TEMP_PREFIX) ? downloading.size === 0 : stat.mtimeMs < cutoff;
-                    if (stale) await rm(full, { force: true });
+                    const temp = name.startsWith(TEMP_PREFIX);
+                    if (temp ? downloading.size === 0 : stat.mtimeMs < cutoff) {
+                        await rm(full, { force: true });
+                        if (!temp) removed++;
+                    }
                 } catch {
                     // Left for the next sweep
                 }
             }
+            return removed;
+        },
+
+        // A file is downloaded while the cache holds its current revision; folders, Docs and Sheets have no icon
+        states(rel) {
+            let parts: string[];
+            try {
+                parts = partsOf(rel);
+            } catch {
+                return null;
+            }
+            let items = listings.get(TOP)?.items;
+            for (const name of parts) {
+                const item = items?.get(name);
+                if (!item || item.entry.type !== 'folder') return null;
+                items = listings.get(item.node.uid)?.items;
+            }
+            if (!items) return null;
+            const children: Record<string, ItemState | null> = {};
+            for (const [name, { entry, node }] of items) {
+                const revision = node.activeRevision;
+                const cached = revision && existsSync(path.join(deps.cacheDir, cacheFileName(node.uid, revision.uid)));
+                children[name] = entry.type === 'file' && !entry.placeholder ? { availability: cached ? 'downloaded' : 'online-only', transfer: null } : null;
+            }
+            return { self: null, children };
         },
     };
 }

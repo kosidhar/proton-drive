@@ -44,6 +44,7 @@ export interface ControlServerOptions {
     engine: Pick<
         ProtonDriveSyncEngine,
         | 'setAvailability'
+        | 'stateEvents'
         | 'availabilityOf'
         | 'hiddenItems'
         | 'pinnedSummary'
@@ -198,6 +199,17 @@ function refuseShared(opts: ControlServerOptions, ...paths: string[]): void {
     if (paths.some((p) => sharedPath(p, opts) !== null)) throw new DriveOpError('EROFS', 'Shared with me is read-only');
 }
 
+// The file managers' status icons: in the Shared with me folder, from its service's listings in memory (#637)
+function withSharedStates(source: FileManagerSource, opts: ControlServerOptions): FileManagerSource {
+    return {
+        ...source,
+        states: (rel) => {
+            const shared = sharedPath(rel, opts);
+            return shared ? shared.drive.states(shared.rel) : source.states(rel);
+        },
+    };
+}
+
 // The listing of the drive's top: My files' items, and the Shared with me folder, marked shared, while it is there
 function topListing(opts: ControlServerOptions, since: number): Array<VfsEntry | SharedEntry> {
     const entries: Array<VfsEntry | SharedEntry> = opts.engine.vfsChildren('');
@@ -245,7 +257,11 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                 // isn't a short name is no name: never blocked, never counted
                 const opener = typeof body.opener === 'string' && body.opener.length > 0 && body.opener.length <= 64 ? body.opener : undefined;
                 const shared = sharedPath(body.path, opts);
-                if (shared) return Response.json({ ok: true, path: (await shared.drive.hydrate(shared.rel, opener)).path });
+                if (shared) {
+                    const { path } = await shared.drive.hydrate(shared.rel, opener);
+                    engine.stateEvents.touch(drivePathOrNull(body.path) ?? body.path); // its status icon (#637)
+                    return Response.json({ ok: true, path });
+                }
                 await engine.hydrate(body.path, { opener });
                 break;
             }
@@ -544,7 +560,7 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
                 return driveRoute(req, url.pathname, opts, sharedSince);
             }
             if (FM_ROUTES.includes(url.pathname)) {
-                return fileManagerRoute(req, url, opts.fileManager);
+                return fileManagerRoute(req, url, opts.fileManager && withSharedStates(opts.fileManager, opts));
             }
             if (CUT_SHORT_ROUTES.includes(url.pathname)) {
                 return cutShortRoute(req, url.pathname, engine);

@@ -194,7 +194,14 @@ export async function startSyncDaemon(options: {
         }
     };
     engine.onSharedWithMeUpdated = refreshShared;
-    const sweepShared = () => void sharedDrive.sweep().catch((e: unknown) => runtime.logger.warn(`Shared with me: the cache sweep failed: ${String(e)}`));
+    // Files it removed go back to online-only in the file managers (#637)
+    const sweepShared = () =>
+        void sharedDrive
+            .sweep()
+            .then((removed) => {
+                if (removed > 0) engine.stateEvents.touchSubtree(sharedRoot());
+            })
+            .catch((e: unknown) => runtime.logger.warn(`Shared with me: the cache sweep failed: ${String(e)}`));
     sweepShared();
     setInterval(sweepShared, 86_400_000).unref();
 
